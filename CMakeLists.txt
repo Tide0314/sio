@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(sio VERSION 0.5.0 LANGUAGES C)
+project(sio VERSION 0.6.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -41,7 +41,6 @@ add_library(sio STATIC
     src/config.c
     src/engine.c
     src/static_world.c
-    src/persist.c
 )
 
 add_library(sio::sio ALIAS sio)
@@ -64,7 +63,25 @@ if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(sio PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
 
-install(TARGETS sio sio_cjson
+# Durability/WAL is an adapter layer: applications that do not need crash
+# recovery link only sio::sio; persistence users additionally link sio::persist.
+add_library(sio_persist STATIC
+    src/persist.c
+)
+add_library(sio::persist ALIAS sio_persist)
+set_target_properties(sio_persist PROPERTIES EXPORT_NAME persist)
+target_include_directories(sio_persist PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(sio_persist
+    PUBLIC
+        sio::sio
+    PRIVATE
+        sio_cjson
+)
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(sio_persist PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+
+install(TARGETS sio sio_persist sio_cjson
     EXPORT sioTargets
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
@@ -130,7 +147,7 @@ if(BUILD_TESTING AND SIO_BUILD_TESTS)
         tests/test_sio.c
         examples/smart_light/smart_light_world.c
     )
-    target_link_libraries(sio_tests PRIVATE sio::sio)
+    target_link_libraries(sio_tests PRIVATE sio::sio sio::persist)
     target_include_directories(sio_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/examples/smart_light)
     if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_options(sio_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
@@ -172,9 +189,10 @@ endif()
 
 if(SIO_BUILD_FUZZERS)
     target_compile_options(sio PRIVATE -fsanitize=fuzzer-no-link,address,undefined -fno-omit-frame-pointer)
+    target_compile_options(sio_persist PRIVATE -fsanitize=fuzzer-no-link,address,undefined -fno-omit-frame-pointer)
     target_compile_options(sio_cjson PRIVATE -fsanitize=fuzzer-no-link,address,undefined -fno-omit-frame-pointer)
     add_executable(sio_fuzz_serialization fuzz/fuzz_serialization.c)
-    target_link_libraries(sio_fuzz_serialization PRIVATE sio::sio)
+    target_link_libraries(sio_fuzz_serialization PRIVATE sio::sio sio::persist)
     target_compile_options(sio_fuzz_serialization PRIVATE -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer)
     target_link_options(sio_fuzz_serialization PRIVATE -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer)
 endif()

@@ -1,8 +1,8 @@
-# SIO — Snapshot-Input-Output (`v0.5 Experimental C11 Prototype`)
+# SIO — Snapshot-Input-Output (`v0.6 Experimental C11 Prototype`)
 
 [![CI](https://github.com/Tide0314/sio/actions/workflows/ci.yml/badge.svg)](https://github.com/Tide0314/sio/actions/workflows/ci.yml)
 
-> **Status**: Experimental architectural prototype (`v0.5`, MIT License). Validated on Linux (`-std=c11 -Wall -Wextra -Wpedantic -Werror`) under ASan/UBSan/LSan and ThreadSanitizer.
+> **Status**: Experimental architectural prototype (`v0.6`, MIT License). Validated on Linux (`-std=c11 -Wall -Wextra -Wpedantic -Werror`) under ASan/UBSan/LSan and ThreadSanitizer.
 
 SIO is an experimental **pure C11** software architecture that models an application as a **logical world** existing as an immutable snapshot, receiving external influences (`sio_input_t`), evolving deterministically according to defined laws (`F`), and producing external effects (`sio_output_t`).
 
@@ -22,6 +22,17 @@ There are **exactly three fundamental elements** in the SIO programming model:
 
 - **Great fit**: Control-plane state machines, IoT/edge device orchestration (separating desired commands from physical feedback), diagnostic/alarm rule engines, configuration centers, and deterministic offline replay/simulation.
 - **Not designed for**: Large persistent CRUD/analytics datasets, high-throughput stateless packet forwarding, or raw audio/video media streaming pipelines (keep those in the imperative shell around SIO worlds).
+
+---
+
+## Design Philosophy & Non-Goals
+
+- **One transition, one world state**: `(S_next, Outputs) = F(S_current, Input)` remains the only mutation path. No entity objects, hidden polling loops, or background threads in the core.
+- **Synchronous callback semantics**: per engine, one evolution at a time holds `evolve_mutex` through rule evaluation, commit and output dispatch. A sink therefore observes exactly the snapshot its output belongs to. Read-only queries are allowed from callbacks; mutating/re-entrant calls fail fast with `SIO_ERR_REENTRANT`.
+- **Persistence is an adapter, not the core**: `sio::sio` is the pure transition kernel. WAL/checkpoint/recovery live in the separately linked `sio::persist` target; applications that do not need crash recovery do not depend on it.
+- **Zero-malloc mode stays opt-in per world**: `static_world` remains a fixed-size, caller-buffer implementation; no heap allocation is introduced there.
+- **Non-goals for the core**: built-in cryptography/authentication, dynamic plugin loading, schema code generation, RPC/networking, and high-throughput asynchronous output pipelines. These belong in adapters or future separate layers.
+- **Feature budget**: new core surface must protect the model or determinism; operational conveniences should live behind adapters/tests/docs rather than expand `sio::sio`.
 
 ---
 
@@ -48,7 +59,7 @@ sio/
 │   ├── config.h                 # sio_world_config_t & sio_rule_registry_t (JSON dynamic config)
 │   ├── engine.h                 # sio_engine_t (8-step atomic evolution & deterministic replay)
 │   ├── static_world.h           # Zero-malloc double-buffered C struct kernel + uint64 bitmasks
-│   └── persist.h                # Crash-safe checkpoints + header-covered CRC32 WAL + durable facade
+│   └── persist.h                # Optional sio::persist adapter: checkpoints + CRC32 WAL + durable facade
 ├── src/
 │   ├── internal.h
 │   ├── value.c
@@ -58,7 +69,7 @@ sio/
 │   ├── config.c
 │   ├── engine.c
 │   ├── static_world.c
-│   └── persist.c
+│   └── persist.c                # Built into sio::persist, not into core sio::sio
 ├── examples/
 │   ├── smart_light/             # Desired vs. actual physical state + failure feedback + replay
 │   ├── multi_world_timer/       # Multi-world Output->Input composition + explicit timer retries
@@ -85,6 +96,13 @@ cmake --build build -j$(nproc)
 ctest --test-dir build --output-on-failure
 ```
 
+`sio::sio` is the core kernel. To use WAL/checkpoint APIs, also link the
+persistence adapter:
+
+```cmake
+target_link_libraries(my_app PRIVATE sio::sio sio::persist)
+```
+
 Install and consume via CMake `find_package(sio CONFIG REQUIRED)`:
 
 ```bash
@@ -100,7 +118,11 @@ cmake --install build --prefix /usr/local
 ./build/sio_epoll_gateway
 ```
 
-### Durability, Typed JSON & Callback Lifetimes (v0.5)
+### Durability, Typed JSON & Callback Lifetimes (v0.6)
+
+Everything in this section that mentions WAL/checkpoints belongs to the optional
+`sio::persist` adapter; the core `sio::sio` library exposes only the transition
+kernel, snapshots, config, and static world.
 
 - **Exact values on the wire**: snapshot/input/output/replay JSON uses schema v2.
   Numeric scalars are typed envelopes (`{"$type":"i64","$value":"..."}` and
@@ -163,19 +185,19 @@ cmake --install build --prefix /usr/local
   `sio_fuzz_serialization`, which round-trips accepted snapshot/input/output/
   tape documents and parses config JSON under persistent ASan/UBSan. CI runs a
   deterministic 20k-input smoke pass over the checked-in seed corpus.
-- **Reconfigure lock scope**: `sio_engine_reconfigure()` clones and compiles the
-  candidate world outside `evolve_mutex`; only publication is serialized.
-  Rule add/remove/enable edits likewise build/validate candidates optimistically
-  and retry on generation drift. Reconfigure publishes snapshot+config in one
-  critical section.
-- **Commit/dispatch decoupling**: `sio_engine_evolve()` releases `evolve_mutex`
-  before sink delivery. Output-producing commits are dispatched in commit-ticket
-  order while later no-output evolutions can continue; output sinks still see
-  the current published snapshot (possibly newer than their output version under
-  concurrent evolution). The re-entrancy guard now covers rule/invariant
-  callbacks as well as OutputSink callbacks.
-  `concurrent_sink_lifecycle` exercises blocking cross-thread sink removal,
-  concurrent add/remove/free churn during evolution, and concurrent
+- **Synchronous callback semantics**: per engine, `evolve_mutex` is held from
+  rule evaluation through snapshot commit and output dispatch. A sink therefore
+  observes exactly the snapshot its output belongs to, and no later
+  evolution/reconfiguration can interleave. Read-only queries are safe from
+  callbacks; any mutating/re-entrant call from a rule, invariant or sink fails
+  fast with `SIO_ERR_REENTRANT`. Removing a sink waits for its in-flight
+  callback from another thread; self-removal is allowed.
+- **Config mutation**: `sio_engine_reconfigure()` clones and validates the
+  candidate outside `evolve_mutex` and publishes snapshot+config atomically.
+  Direct rule add/remove/enable and conflict-policy edits stay simple and
+  serialized under `evolve_mutex` (no optimistic retry machinery).
+  `concurrent_sink_lifecycle` still exercises blocking cross-thread sink
+  removal, add/remove/free churn, concurrent rule additions and
   reconfigure+evolve under TSan.
 
 ### Reproducible Microbenchmarks
@@ -234,7 +256,7 @@ For design details, ownership conventions, assumptions, trade-offs, plugin strat
 
 ---
 
-## Roadmap (`v0.5+`)
+## Roadmap (`v0.6+`)
 
 - **Dynamic C Plugin Loader**: `dlopen`/`dlsym` ABI boundary integrated with `sio_rule_registry_t` and plugin hash pinning in `sio_replay_tape_t`.
 - **Fuzzing & Static Analysis**: `libFuzzer` harnesses for JSON parsers, WAL recovery, and evolution sequences.

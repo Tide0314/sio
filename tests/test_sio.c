@@ -3095,7 +3095,6 @@ typedef struct {
     atomic_int calls;
 } rv_churn_ctx_t;
 
-static atomic_size_t g_rv_churn_callbacks;
 static atomic_uint_fast64_t g_rv_last_dispatch_version;
 static atomic_bool g_rv_dispatch_order_ok;
 
@@ -3103,7 +3102,6 @@ static void rv_churn_sink(const sio_output_t *out, void *user_data) {
     (void)out;
     rv_churn_ctx_t *ctx = (rv_churn_ctx_t *)user_data;
     atomic_fetch_add_explicit(&ctx->calls, 1, memory_order_relaxed);
-    atomic_fetch_add_explicit(&g_rv_churn_callbacks, 1, memory_order_relaxed);
     for (volatile int spin = 0; spin < 50; ++spin) {
     }
 }
@@ -3251,45 +3249,6 @@ static void test_concurrent_sink_lifecycle(void) {
     sio_snapshot_release(snap);
     sio_engine_destroy(eng);
 
-    /* A blocked slow sink must not hold evolve_mutex: a no-output evolution
-       from another thread commits and returns while the sink is still running. */
-    eng = rv_make_tick_engine();
-    rv_wait_remove_ctx_t slow_ctx;
-    memset(&slow_ctx, 0, sizeof(slow_ctx));
-    slow_ctx.engine = eng;
-    atomic_init(&slow_ctx.entered, 0);
-    atomic_init(&slow_ctx.release, 0);
-    atomic_init(&slow_ctx.remove_started, 0);
-    atomic_init(&slow_ctx.remove_done, 0);
-    slow_ctx.sink_id = sio_engine_add_output_sink(eng, rv_blocking_sink, &slow_ctx);
-    SIO_ASSERT(slow_ctx.sink_id != 0);
-    rv_evolve_once_arg_t slow_arg;
-    slow_arg.engine = eng;
-    slow_arg.input = tick;
-    atomic_init(&slow_arg.finished, 0);
-    pthread_t slow_thread;
-    SIO_ASSERT(pthread_create(&slow_thread, NULL, rv_evolve_once_thread, &slow_arg) == 0);
-    while (!atomic_load_explicit(&slow_ctx.entered, memory_order_acquire)) {
-        rv_thread_yield();
-    }
-    sio_input_t noop;
-    SIO_ASSERT(sio_input_init(&noop, "noop", NULL, NULL) == SIO_OK);
-    sio_evolution_result_t no_out;
-    SIO_ASSERT(sio_engine_evolve(eng, &noop, &no_out) == SIO_OK);
-    SIO_ASSERT(no_out.committed);
-    SIO_ASSERT_EQ_INT(no_out.output_count, 0);
-    SIO_ASSERT_EQ_INT(sio_snapshot_get_int(no_out.snapshot, "x", -1), 1);
-    SIO_ASSERT_EQ_INT(sio_snapshot_version(no_out.snapshot), 2);
-    sio_evolution_result_free(&no_out);
-    sio_input_free(&noop);
-    atomic_store_explicit(&slow_ctx.release, 1, memory_order_release);
-    SIO_ASSERT(pthread_join(slow_thread, NULL) == 0);
-    snap = sio_engine_snapshot(eng);
-    SIO_ASSERT_EQ_INT(sio_snapshot_version(snap), 2);
-    SIO_ASSERT_EQ_INT(sio_snapshot_get_int(snap, "x", -1), 1);
-    sio_snapshot_release(snap);
-    sio_engine_destroy(eng);
-
     /* Churn add/remove/free concurrently with many evolving writers. */
     eng = rv_make_tick_engine();
     atomic_init(&g_rv_dispatch_order_ok, true);
@@ -3297,7 +3256,6 @@ static void test_concurrent_sink_lifecycle(void) {
     SIO_ASSERT(sio_engine_add_output_sink(eng, rv_order_sink, NULL) != 0);
     atomic_int start;
     atomic_init(&start, 0);
-    atomic_init(&g_rv_churn_callbacks, 0);
     rv_churn_worker_arg_t warg = {.engine = eng, .input = &tick, .start = &start};
     pthread_t evolvers[4], churners[2];
     for (int i = 0; i < 4; ++i) {
@@ -3359,8 +3317,9 @@ static void test_concurrent_sink_lifecycle(void) {
     sio_world_config_destroy(c2);
     sio_engine_destroy(eng);
 
-    /* Concurrent rule additions and evolution: optimistic config edits retry
-       on generation drift without blocking the evolve hot path on compile. */
+    /* Concurrent rule additions and evolution: config edits and commits are
+       serialized by evolve_mutex, and every completed rule addition is
+       visible in the final config. */
     eng = rv_make_tick_engine();
     atomic_int add_start;
     atomic_init(&add_start, 0);
