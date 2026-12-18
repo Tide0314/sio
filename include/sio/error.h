@@ -21,7 +21,8 @@ typedef enum {
     SIO_ERR_OOM = 10,
     SIO_ERR_REENTRANT = 11,
     SIO_ERR_VERSION_EXHAUSTED = 12,
-    SIO_ERR_IO = 13
+    SIO_ERR_IO = 13,
+    SIO_ERR_CONFIG_MISMATCH = 14
 } sio_status_t;
 
 typedef struct {

@@ -41,6 +41,20 @@ sio_status_t sio_persist_save_checkpoint(
     sio_wal_t *wal,
     sio_error_t *err);
 
+/*
+ * Engine-level checkpoint: snapshots `engine` and binds the checkpoint both to
+ * the WAL watermark and to sio_engine_config_digest(engine). Recovery with this
+ * checkpoint rejects a different configuration with SIO_ERR_CONFIG_MISMATCH.
+ * Prefer this over sio_persist_save_checkpoint when recovery must detect
+ * rule/config drift. The WAL is fsync'd first and the snapshot is retained
+ * internally for the duration of the save.
+ */
+sio_status_t sio_persist_save_engine_checkpoint(
+    const char *checkpoint_path,
+    const sio_engine_t *engine,
+    sio_wal_t *wal,
+    sio_error_t *err);
+
 sio_status_t sio_persist_load_snapshot(
     const char *checkpoint_path,
     const sio_snapshot_t **out_snap,
@@ -64,8 +78,11 @@ void sio_wal_close(sio_wal_t *wal);
 /*
  * Recovers a world engine from an optional checkpoint file and optional WAL file:
  * - If checkpoint_path exists, restores its snapshot as base; otherwise uses default_initial_or_null.
- * - If the checkpoint was written by sio_persist_save_checkpoint, records whose
- *   wal_id matches the checkpoint watermark and seq <= watermark are skipped.
+ * - If the checkpoint was written by sio_persist_save_engine_checkpoint and the
+ *   supplied config's digest differs from the stored config_digest, recovery
+ *   returns SIO_ERR_CONFIG_MISMATCH before replaying WAL inputs.
+ * - If the checkpoint has a WAL watermark, records whose wal_id matches it and
+ *   seq <= watermark are skipped.
  *   A WAL with a different wal_id is treated as a new generation and replayed
  *   from the start (e.g. after a checkpoint + wal_truncate rotation).
  * - All other intact CRC32-verified WAL inputs are replayed in order. Each one

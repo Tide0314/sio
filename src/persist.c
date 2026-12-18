@@ -164,7 +164,11 @@ static uint64_t make_wal_id(void) {
     return id != 0 ? id : 1;
 }
 
-static char *checkpoint_json(const sio_snapshot_t *snap, const sio_wal_t *wal, sio_error_t *err) {
+static char *checkpoint_json(
+    const sio_snapshot_t *snap,
+    const sio_wal_t *wal,
+    const char *config_digest,
+    sio_error_t *err) {
     cJSON *root = sio_snapshot_to_cjson(snap);
     if (!root) {
         sio_error_set(err, SIO_ERR_OOM, "Failed building checkpoint JSON");
@@ -181,9 +185,12 @@ static char *checkpoint_json(const sio_snapshot_t *snap, const sio_wal_t *wal, s
         char seq_buf[32];
         snprintf(id_buf, sizeof(id_buf), "%llu", (unsigned long long)wal->wal_id);
         snprintf(seq_buf, sizeof(seq_buf), "%llu", (unsigned long long)wal->last_seq);
-        const bool ok =
+        bool ok =
             cJSON_AddStringToObject(wm, "wal_id", id_buf) != NULL &&
             cJSON_AddStringToObject(wm, "seq", seq_buf) != NULL;
+        if (ok && config_digest) {
+            ok = cJSON_AddStringToObject(wm, "config_digest", config_digest) != NULL;
+        }
         if (!ok) {
             cJSON_Delete(wm);
             cJSON_Delete(root);
@@ -215,12 +222,13 @@ static sio_status_t save_checkpoint_internal(
     const char *checkpoint_path,
     const sio_snapshot_t *snap,
     sio_wal_t *wal,
+    const char *config_digest,
     sio_error_t *err) {
     if (!checkpoint_path || checkpoint_path[0] == '\0' || !snap) {
         sio_error_set(err, SIO_ERR_INVALID_ARG, "Invalid arguments saving checkpoint");
         return SIO_ERR_INVALID_ARG;
     }
-    char *json = checkpoint_json(snap, wal, err);
+    char *json = checkpoint_json(snap, wal, config_digest, err);
     if (!json) {
         return err && err->code != SIO_OK ? err->code : SIO_ERR_OOM;
     }
@@ -291,15 +299,10 @@ sio_status_t sio_persist_save_snapshot(
     const sio_snapshot_t *snap,
     sio_error_t *err) {
     sio_error_clear(err);
-    return save_checkpoint_internal(checkpoint_path, snap, NULL, err);
+    return save_checkpoint_internal(checkpoint_path, snap, NULL, NULL, err);
 }
 
-sio_status_t sio_persist_save_checkpoint(
-    const char *checkpoint_path,
-    const sio_snapshot_t *snap,
-    sio_wal_t *wal,
-    sio_error_t *err) {
-    sio_error_clear(err);
+static sio_status_t prepare_wal_for_checkpoint(sio_wal_t *wal, sio_error_t *err) {
     if (!wal) {
         sio_error_set(err, SIO_ERR_INVALID_ARG, "WAL is required for a watermarked checkpoint");
         return SIO_ERR_INVALID_ARG;
@@ -315,27 +318,66 @@ sio_status_t sio_persist_save_checkpoint(
         sio_error_set(err, SIO_ERR_IO, "fsync() WAL before checkpoint failed: %s", strerror(errno));
         return SIO_ERR_IO;
     }
-    return save_checkpoint_internal(checkpoint_path, snap, wal, err);
+    return SIO_OK;
 }
+
+sio_status_t sio_persist_save_checkpoint(
+    const char *checkpoint_path,
+    const sio_snapshot_t *snap,
+    sio_wal_t *wal,
+    sio_error_t *err) {
+    sio_error_clear(err);
+    const sio_status_t wst = prepare_wal_for_checkpoint(wal, err);
+    if (wst != SIO_OK) {
+        return wst;
+    }
+    return save_checkpoint_internal(checkpoint_path, snap, wal, NULL, err);
+}
+
+sio_status_t sio_persist_save_engine_checkpoint(
+    const char *checkpoint_path,
+    const sio_engine_t *engine,
+    sio_wal_t *wal,
+    sio_error_t *err) {
+    sio_error_clear(err);
+    if (!checkpoint_path || checkpoint_path[0] == '\0' || !engine || !wal) {
+        sio_error_set(err, SIO_ERR_INVALID_ARG, "Invalid arguments saving engine checkpoint");
+        return SIO_ERR_INVALID_ARG;
+    }
+    const sio_snapshot_t *snap = sio_engine_snapshot(engine);
+    if (!snap) {
+        sio_error_set(err, SIO_ERR_INVALID_ARG, "Engine has no snapshot to checkpoint");
+        return SIO_ERR_INVALID_ARG;
+    }
+    char digest[33];
+    sio_engine_config_digest(engine, digest);
+    const sio_status_t wst = prepare_wal_for_checkpoint(wal, err);
+    sio_status_t st = wst;
+    if (st == SIO_OK) {
+        st = save_checkpoint_internal(checkpoint_path, snap, wal, digest, err);
+    }
+    sio_snapshot_release(snap);
+    return st;
+}
+
+typedef struct {
+    bool has_watermark;
+    uint64_t wal_id;
+    uint64_t seq;
+    bool has_config_digest;
+    char config_digest[33];
+} sio_checkpoint_meta_t;
 
 static sio_status_t load_checkpoint_internal(
     const char *checkpoint_path,
     const sio_snapshot_t **out_snap,
-    bool *out_has_wm,
-    uint64_t *out_wm_id,
-    uint64_t *out_wm_seq,
+    sio_checkpoint_meta_t *out_meta,
     sio_error_t *err) {
     if (out_snap) {
         *out_snap = NULL;
     }
-    if (out_has_wm) {
-        *out_has_wm = false;
-    }
-    if (out_wm_id) {
-        *out_wm_id = 0;
-    }
-    if (out_wm_seq) {
-        *out_wm_seq = 0;
+    if (out_meta) {
+        memset(out_meta, 0, sizeof(*out_meta));
     }
     if (!checkpoint_path || !out_snap) {
         sio_error_set(err, SIO_ERR_INVALID_ARG, "Invalid arguments loading checkpoint");
@@ -418,32 +460,47 @@ static sio_status_t load_checkpoint_internal(
         return st;
     }
 
-    bool has_wm = false;
-    uint64_t wm_id = 0;
-    uint64_t wm_seq = 0;
+    sio_checkpoint_meta_t meta;
+    memset(&meta, 0, sizeof(meta));
     const cJSON *wm = cJSON_GetObjectItemCaseSensitive(root, "wal_watermark");
     if (wm) {
         const cJSON *id_j = cJSON_GetObjectItemCaseSensitive(wm, "wal_id");
         const cJSON *seq_j = cJSON_GetObjectItemCaseSensitive(wm, "seq");
-        if (!cJSON_IsObject(wm) || !sio_u64_from_cjson(id_j, &wm_id) ||
-            !sio_u64_from_cjson(seq_j, &wm_seq)) {
+        if (!cJSON_IsObject(wm) || !sio_u64_from_cjson(id_j, &meta.wal_id) ||
+            !sio_u64_from_cjson(seq_j, &meta.seq)) {
             cJSON_Delete(root);
             sio_snapshot_release(*out_snap);
             *out_snap = NULL;
             sio_error_set(err, SIO_ERR_JSON_PARSE, "Invalid WAL watermark in checkpoint");
             return SIO_ERR_JSON_PARSE;
         }
-        has_wm = true;
+        meta.has_watermark = true;
+        const cJSON *cd = cJSON_GetObjectItemCaseSensitive(wm, "config_digest");
+        if (cd) {
+            bool digest_ok = cJSON_IsString(cd) && cd->valuestring && strlen(cd->valuestring) == 32;
+            if (digest_ok) {
+                for (size_t i = 0; i < 32; ++i) {
+                    const char c = cd->valuestring[i];
+                    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+                        digest_ok = false;
+                        break;
+                    }
+                }
+            }
+            if (!digest_ok) {
+                cJSON_Delete(root);
+                sio_snapshot_release(*out_snap);
+                *out_snap = NULL;
+                sio_error_set(err, SIO_ERR_JSON_PARSE, "Invalid config_digest in checkpoint watermark");
+                return SIO_ERR_JSON_PARSE;
+            }
+            memcpy(meta.config_digest, cd->valuestring, 33);
+            meta.has_config_digest = true;
+        }
     }
     cJSON_Delete(root);
-    if (out_has_wm) {
-        *out_has_wm = has_wm;
-    }
-    if (out_wm_id) {
-        *out_wm_id = wm_id;
-    }
-    if (out_wm_seq) {
-        *out_wm_seq = wm_seq;
+    if (out_meta) {
+        *out_meta = meta;
     }
     return SIO_OK;
 }
@@ -453,7 +510,8 @@ sio_status_t sio_persist_load_snapshot(
     const sio_snapshot_t **out_snap,
     sio_error_t *err) {
     sio_error_clear(err);
-    return load_checkpoint_internal(checkpoint_path, out_snap, NULL, NULL, NULL, err);
+    sio_checkpoint_meta_t ignored;
+    return load_checkpoint_internal(checkpoint_path, out_snap, &ignored, err);
 }
 
 /*
@@ -840,13 +898,11 @@ sio_status_t sio_persist_recover_engine(
     if (out_truncated_tail_ignored) *out_truncated_tail_ignored = false;
 
     const sio_snapshot_t *base = NULL;
-    bool has_wm = false;
-    uint64_t wm_id = 0;
-    uint64_t wm_seq = 0;
+    sio_checkpoint_meta_t meta;
+    memset(&meta, 0, sizeof(meta));
     if (checkpoint_path_or_null) {
         sio_error_t load_err = {0};
-        const sio_status_t lst = load_checkpoint_internal(
-            checkpoint_path_or_null, &base, &has_wm, &wm_id, &wm_seq, &load_err);
+        const sio_status_t lst = load_checkpoint_internal(checkpoint_path_or_null, &base, &meta, &load_err);
         if (lst != SIO_OK && lst != SIO_ERR_NOT_FOUND) {
             if (err) *err = load_err;
             return lst;
@@ -860,6 +916,18 @@ sio_status_t sio_persist_recover_engine(
     sio_snapshot_release(base);
     if (!eng) {
         return err && err->code != SIO_OK ? err->code : SIO_ERR_OOM;
+    }
+    if (meta.has_config_digest) {
+        char actual_digest[33];
+        sio_engine_config_digest(eng, actual_digest);
+        if (strcmp(actual_digest, meta.config_digest) != 0) {
+            sio_error_set(
+                err,
+                SIO_ERR_CONFIG_MISMATCH,
+                "Checkpoint config digest does not match the supplied config");
+            sio_engine_destroy(eng);
+            return SIO_ERR_CONFIG_MISMATCH;
+        }
     }
     if (!wal_path_or_null) {
         *out_engine = eng;
@@ -892,10 +960,10 @@ sio_status_t sio_persist_recover_engine(
         sio_engine_destroy(eng);
         return st;
     }
-    if (wal_id != 0 && has_wm && wal_id == wm_id && last_seq < wm_seq) {
+    if (wal_id != 0 && meta.has_watermark && wal_id == meta.wal_id && last_seq < meta.seq) {
         sio_error_set(err, SIO_ERR_JSON_PARSE,
                       "WAL ends before its checkpoint watermark (checkpoint seq=%llu, WAL seq=%llu)",
-                      (unsigned long long)wm_seq, (unsigned long long)last_seq);
+                      (unsigned long long)meta.seq, (unsigned long long)last_seq);
         close(fd);
         sio_engine_destroy(eng);
         return SIO_ERR_JSON_PARSE;
@@ -932,7 +1000,7 @@ sio_status_t sio_persist_recover_engine(
         expected_seq = seq + 1;
         offset = next_offset;
 
-        if (has_wm && rec_id == wm_id && seq <= wm_seq) {
+        if (meta.has_watermark && rec_id == meta.wal_id && seq <= meta.seq) {
             free(payload);
             continue;
         }

@@ -1,0 +1,1 @@
+{"conflict_policy":"value_mismatch","rules":[{"id":"r","kind":"input","on_input":"go","writes":["x"],"when":[{"key":"x","op":"lt","value":10}],"actions":[{"op":"increment","key":"x","by":1}],"emit":[{"type":"evt","payload":{"x":1}}]}],"invariants":[{"id":"i","key":"x","op":"between","min":0,"max":9}],"default_state":{"x":0}}
