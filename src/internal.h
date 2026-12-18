@@ -16,6 +16,16 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* Internal snapshot-delta builder used by engine.c's CoW derive path. */
+typedef struct {
+    sio_kv_map_t upserts;
+    char **removals;
+    size_t removal_count;
+} sio_snapshot_delta_t;
+
+void sio_snapshot_delta_init(sio_snapshot_delta_t *delta);
+void sio_snapshot_delta_free(sio_snapshot_delta_t *delta);
+
 /* String utilities */
 char *sio_strdup(const char *s);
 char *sio_strndup(const char *s, size_t n);

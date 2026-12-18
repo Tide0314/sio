@@ -16,7 +16,7 @@ int main(void) {
         return 1;
     }
     const sio_snapshot_t *snap = sio_engine_snapshot(engine);
-    const int ok = snap != NULL && sio_snapshot_get_int(snap, "answer", -1) == 42;
+    const int ok = snap != NULL && sio_value_as_int(sio_snapshot_find(snap, "answer"), -1) == 42;
     sio_snapshot_release(snap);
     sio_engine_destroy(engine);
     return ok ? 0 : 1;

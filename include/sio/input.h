@@ -36,10 +36,6 @@ void sio_input_free(sio_input_t *input);
 bool sio_input_equals(const sio_input_t *a, const sio_input_t *b);
 
 const sio_value_t *sio_input_param(const sio_input_t *input, const char *key);
-bool sio_input_param_bool(const sio_input_t *input, const char *key, bool fallback);
-int64_t sio_input_param_int(const sio_input_t *input, const char *key, int64_t fallback);
-double sio_input_param_double(const sio_input_t *input, const char *key, double fallback);
-const char *sio_input_param_string(const sio_input_t *input, const char *key, const char *fallback);
 
 char *sio_input_to_json_string(const sio_input_t *input, bool pretty, sio_error_t *err);
 sio_status_t sio_input_from_json_string(const char *json_text, sio_input_t *out_input, sio_error_t *err);

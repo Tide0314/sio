@@ -35,9 +35,7 @@ static void bus_free(output_bus_t *bus) {
 }
 
 static void print_snapshot(const char *label, const sio_snapshot_t *snap) {
-    char digest[33];
-    sio_snapshot_canonical_digest(snap, digest);
-    printf("[%s] version=%llu digest=%.12s\n", label, (unsigned long long)sio_snapshot_version(snap), digest);
+    printf("[%s] version=%llu\n", label, (unsigned long long)sio_snapshot_version(snap));
 
     sio_kv_map_t map;
     if (sio_snapshot_entries(snap, &map) == SIO_OK) {
@@ -197,9 +195,6 @@ int main(int argc, char **argv) {
     sio_engine_replay_tape(engine, &reloaded, &rep);
 
     const sio_snapshot_t *live_final = sio_engine_snapshot(engine);
-    char live_digest[33], rep_digest[33];
-    sio_snapshot_canonical_digest(live_final, live_digest);
-    sio_snapshot_canonical_digest(rep.final_snapshot, rep_digest);
 
     bool outputs_match = (physical_bus.count == rep.output_count);
     for (size_t i = 0; outputs_match && i < physical_bus.count; ++i) {
@@ -210,8 +205,6 @@ int main(int argc, char **argv) {
     const bool snap_match = sio_snapshot_equals(live_final, rep.final_snapshot);
 
     printf("\n=== Deterministic Replay Verification ===\n");
-    printf("live digest   : %s\n", live_digest);
-    printf("replay digest : %s\n", rep_digest);
     printf("match         : %s\n", snap_match ? "YES" : "NO");
     printf("outputs match : %s\n", outputs_match ? "YES" : "NO");
 

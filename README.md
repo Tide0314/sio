@@ -1,8 +1,8 @@
-# SIO — Snapshot-Input-Output (`v0.7 Experimental C11 Prototype`)
+# SIO — Snapshot-Input-Output (`v0.8 Experimental C11 Prototype`)
 
 [![CI](https://github.com/Tide0314/sio/actions/workflows/ci.yml/badge.svg)](https://github.com/Tide0314/sio/actions/workflows/ci.yml)
 
-> **Status**: Experimental architectural prototype (`v0.7`, MIT License). Validated on Linux (`-std=c11 -Wall -Wextra -Wpedantic -Werror`) under ASan/UBSan/LSan and ThreadSanitizer.
+> **Status**: Experimental architectural prototype (`v0.8`, MIT License). Validated on Linux (`-std=c11 -Wall -Wextra -Wpedantic -Werror`) under ASan/UBSan/LSan and ThreadSanitizer.
 
 SIO is an experimental **pure C11** software architecture that models an application as a **logical world** existing as an immutable snapshot, receiving external influences (`sio_input_t`), evolving deterministically according to defined laws (`F`), and producing external effects (`sio_output_t`).
 
@@ -35,13 +35,20 @@ There are **exactly three fundamental elements** in the SIO programming model:
 - **Non-goals for the core**: built-in cryptography/authentication, dynamic plugin loading, schema code generation, RPC/networking, and high-throughput asynchronous output pipelines. These belong in adapters or future separate layers.
 - **Feature budget**: new core surface must protect the model or determinism; operational conveniences should live behind adapters/tests/docs rather than expand `sio::sio`.
 
+### C-Style API Rules
+
+- One primitive per concept: lookup returns `const sio_value_t *`; typed interpretation uses `sio_value_as_bool/int/double/string()`. Context-specific getter wrappers are intentionally not part of the public API.
+- Explicit ownership and explicit synchronization: no hidden retries, no built-in durable facade, no implicit config identity checks.
+- Errors return through `sio_status_t` / `sio_error_t`; no callbacks into hidden background systems.
+- Convenience belongs in examples, tests, or the caller's shell — not in the kernel header.
+
 ### Guarantee Matrix
 
 | Concern | `sio::sio` kernel | `sio::persist` adapter | Caller / outer layer |
 |---|---|---|---|
 | Deterministic transition, conflict/invariant handling, atomic commit, post-commit outputs | Guarantees | — | Supplies inputs/rules |
 | Snapshot/result ownership, lifetime, OOM error returns | Guarantees | Uses | Frees results per API |
-| Callback re-entrancy and single-writer engine serialization | Guarantees | Serializes facade calls | Does not share one engine across writers without API rules |
+| Callback re-entrancy and per-engine evolution serialization | Guarantees | Low-level handles; caller serializes engine/WAL operations | Does not share one engine across writers without API rules |
 | Config identity / version matching for checkpoints, WAL or replay tapes | Not provided | Does not enforce | **Caller pins and verifies** (config hash/version) |
 | WAL framing, record CRC, watermark skip, torn-tail repair, atomic checkpoint replace | — | Guarantees | Chooses paths, fsync/backup policy |
 | Filesystem/hardware crash tolerance, backups, replication | — | Best-effort per POSIX fsync contract | **Caller/platform** |
@@ -74,7 +81,7 @@ sio/
 │   ├── config.h                 # sio_world_config_t & sio_rule_registry_t (JSON dynamic config)
 │   ├── engine.h                 # sio_engine_t (8-step atomic evolution & deterministic replay)
 │   ├── static_world.h           # Zero-malloc double-buffered C struct kernel + uint64 bitmasks
-│   └── persist.h                # Optional sio::persist adapter: checkpoints + CRC32 WAL + durable facade
+│   └── persist.h                # Optional sio::persist adapter: checkpoints + CRC32 WAL + recovery primitives
 ├── src/
 │   ├── internal.h
 │   ├── value.c
@@ -96,7 +103,7 @@ sio/
 │   └── corpus/                  # Seed documents for deterministic fuzz smoke runs
 └── tests/
     ├── consumer/                # Installed-package find_package() smoke consumer
-    └── test_sio.c               # 27 CTest suites (callbacks, concurrency churn, random properties, WAL recovery, static world & TSan)
+    └── test_sio.c               # 26 CTest suites (callbacks, concurrency churn, random properties, WAL recovery, static world & TSan)
 ```
 
 ---
@@ -133,7 +140,7 @@ cmake --install build --prefix /usr/local
 ./build/sio_epoll_gateway
 ```
 
-### Durability, Typed JSON & Callback Lifetimes (v0.7)
+### Durability, Typed JSON & Callback Lifetimes (v0.8)
 
 Everything in this section that mentions WAL/checkpoints belongs to the optional
 `sio::persist` adapter; the core `sio::sio` library exposes only the transition
@@ -164,15 +171,10 @@ kernel, snapshots, config, and static world.
   fingerprint (for example a hash of the JSON config file or plugin manifest)
   and verify it before calling recover/replay. The core no longer computes
   config digests or embeds config identity in tapes.
-- **Durable facade**: for serialized evolve/checkpoint/WAL rotation use
-  `sio_durable_world_t` (`sio_durable_world_open/evolve/checkpoint/
-  checkpoint_and_rotate`): one mutex covers snapshot capture and WAL watermark.
-  Low-level `sio_persist_save_checkpoint` and raw WAL APIs remain single-writer
-  when called directly. Checkpoint save takes a snapshot explicitly.
-- **Optional state digest utility**: `sio_snapshot_state_digest()` and
-  `sio_snapshot_canonical_digest()` remain pure read-only helpers for callers
-  building their own fingerprints; they are not used internally for checkpoint
-  or replay identity.
+- **Persistence primitives are explicitly single-writer**: `sio_persist_*` and
+  `sio_wal_*` do no internal locking. The caller serializes evolve, WAL append
+  and checkpoint capture (for example on one owner thread) and passes the
+  matching snapshot explicitly.
 - **Callback ownership**: the call that removes an output sink waits for that
   subscription's in-flight callback from another thread, and a sink may remove
   itself in its own callback; no later output in that dispatch observes the
@@ -250,12 +252,12 @@ Initial snapshot (`v0`):
 
 static void on_toggle(const sio_snapshot_view_t *v, const sio_input_t *in, sio_proposal_t *p, void *ud) {
     (void)in; (void)ud;
-    sio_proposal_set_bool(p, "switch.on", !sio_view_get_bool(v, "switch.on", false));
+    sio_proposal_set_bool(p, "switch.on", !sio_value_as_bool(sio_view_find(v, "switch.on"), false));
 }
 
 static void on_switch_changed(const sio_snapshot_view_t *v, sio_proposal_t *p, void *ud) {
     (void)ud;
-    sio_proposal_set_bool(p, "light.desired_on", sio_view_get_bool(v, "switch.on", false));
+    sio_proposal_set_bool(p, "light.desired_on", sio_value_as_bool(sio_view_find(v, "switch.on"), false));
 }
 ```
 
@@ -263,7 +265,7 @@ For design details, ownership conventions, assumptions, trade-offs, plugin strat
 
 ---
 
-## Roadmap (`v0.7+`)
+## Roadmap (`v0.8+`)
 
 - **Dynamic C Plugin Loader**: `dlopen`/`dlsym` ABI boundary integrated with `sio_rule_registry_t` and plugin hash pinning in `sio_replay_tape_t`.
 - **Fuzzing & Static Analysis**: `libFuzzer` harnesses for JSON parsers, WAL recovery, and evolution sequences.

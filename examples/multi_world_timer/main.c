@@ -9,6 +9,31 @@
 #include <stdlib.h>
 #include <string.h>
 
+static bool ex_view_bool(const sio_snapshot_view_t *v, const char *k, bool fb) {
+    return sio_value_as_bool(sio_view_find(v, k), fb);
+}
+static int64_t ex_view_int(const sio_snapshot_view_t *v, const char *k, int64_t fb) {
+    return sio_value_as_int(sio_view_find(v, k), fb);
+}
+static const char *ex_view_str(const sio_snapshot_view_t *v, const char *k, const char *fb) {
+    return sio_value_as_string(sio_view_find(v, k), fb);
+}
+static bool ex_input_bool(const sio_input_t *in, const char *k, bool fb) {
+    return sio_value_as_bool(sio_input_param(in, k), fb);
+}
+static int64_t ex_input_int(const sio_input_t *in, const char *k, int64_t fb) {
+    return sio_value_as_int(sio_input_param(in, k), fb);
+}
+static bool ex_snapshot_bool(const sio_snapshot_t *s, const char *k, bool fb) {
+    return sio_value_as_bool(sio_snapshot_find(s, k), fb);
+}
+static int64_t ex_snapshot_int(const sio_snapshot_t *s, const char *k, int64_t fb) {
+    return sio_value_as_int(sio_snapshot_find(s, k), fb);
+}
+static const char *ex_snapshot_str(const sio_snapshot_t *s, const char *k, const char *fb) {
+    return sio_value_as_string(sio_snapshot_find(s, k), fb);
+}
+
 /*
  * Demonstrates two SIO principles without polluting the 3-element model:
  * 1. Explicit Timer Workflow: Controller World emits "sys.timer.schedule" and reacts to "sys.timer.fired".
@@ -54,8 +79,8 @@ static void queue_free(out_queue_t *q) {
 /* Controller World Rules */
 static void ctrl_on_command(const sio_snapshot_view_t *v, const sio_input_t *in, sio_proposal_t *p, void *ud) {
     (void)ud;
-    const bool target = sio_input_param_bool(in, "on", true);
-    const int64_t next_seq = sio_view_get_int(v, "ctrl.seq", 0) + 1;
+    const bool target = ex_input_bool(in, "on", true);
+    const int64_t next_seq = ex_view_int(v, "ctrl.seq", 0) + 1;
 
     sio_proposal_set_bool(p, "ctrl.desired_on", target);
     sio_proposal_set_int(p, "ctrl.seq", next_seq);
@@ -80,15 +105,15 @@ static void ctrl_on_command(const sio_snapshot_view_t *v, const sio_input_t *in,
 
 static void ctrl_on_timer(const sio_snapshot_view_t *v, const sio_input_t *in, sio_proposal_t *p, void *ud) {
     (void)ud;
-    if (strcmp(sio_view_get_string(v, "ctrl.phase", ""), "awaiting_ack") != 0) {
+    if (strcmp(ex_view_str(v, "ctrl.phase", ""), "awaiting_ack") != 0) {
         return;
     }
-    const int64_t active_seq = sio_view_get_int(v, "ctrl.seq", 0);
-    if (sio_input_param_int(in, "seq", -1) != active_seq) {
+    const int64_t active_seq = ex_view_int(v, "ctrl.seq", 0);
+    if (ex_input_int(in, "seq", -1) != active_seq) {
         return; /* Stale timer ignored deterministically */
     }
-    const int64_t retries = sio_view_get_int(v, "ctrl.retry_count", 0);
-    const int64_t max_retries = sio_view_get_int(v, "ctrl.max_retries", 2);
+    const int64_t retries = ex_view_int(v, "ctrl.retry_count", 0);
+    const int64_t max_retries = ex_view_int(v, "ctrl.max_retries", 2);
 
     if (retries < max_retries) {
         const int64_t next_retry = retries + 1;
@@ -96,7 +121,7 @@ static void ctrl_on_timer(const sio_snapshot_view_t *v, const sio_input_t *in, s
 
         sio_kv_map_t net_p;
         sio_kv_map_init(&net_p);
-        sio_kv_map_set_bool(&net_p, "on", sio_view_get_bool(v, "ctrl.desired_on", false));
+        sio_kv_map_set_bool(&net_p, "on", ex_view_bool(v, "ctrl.desired_on", false));
         sio_kv_map_set_int(&net_p, "seq", active_seq);
         sio_proposal_emit(p, "net.send_command", &net_p);
         sio_kv_map_free(&net_p);
@@ -116,11 +141,11 @@ static void ctrl_on_timer(const sio_snapshot_view_t *v, const sio_input_t *in, s
 
 static void ctrl_on_ack(const sio_snapshot_view_t *v, const sio_input_t *in, sio_proposal_t *p, void *ud) {
     (void)ud;
-    if (sio_input_param_int(in, "seq", -1) != sio_view_get_int(v, "ctrl.seq", 0)) {
+    if (ex_input_int(in, "seq", -1) != ex_view_int(v, "ctrl.seq", 0)) {
         return;
     }
     sio_proposal_set_string(p, "ctrl.phase", "synced");
-    sio_proposal_set_bool(p, "ctrl.confirmed_on", sio_input_param_bool(in, "actual_on", false));
+    sio_proposal_set_bool(p, "ctrl.confirmed_on", ex_input_bool(in, "actual_on", false));
 
     sio_kv_map_t cancel_p;
     sio_kv_map_init(&cancel_p);
@@ -132,7 +157,7 @@ static void ctrl_on_ack(const sio_snapshot_view_t *v, const sio_input_t *in, sio
 /* Actuator World Rules */
 static void act_on_packet(const sio_snapshot_view_t *v, const sio_input_t *in, sio_proposal_t *p, void *ud) {
     (void)ud;
-    const int64_t attempt = sio_view_get_int(v, "hw.rx_attempts", 0) + 1;
+    const int64_t attempt = ex_view_int(v, "hw.rx_attempts", 0) + 1;
     sio_proposal_set_int(p, "hw.rx_attempts", attempt);
 
     /* Simulate loss on first 2 packets, succeed on 3rd attempt (after retries). */
@@ -141,8 +166,8 @@ static void act_on_packet(const sio_snapshot_view_t *v, const sio_input_t *in, s
         return;
     }
 
-    const bool target = sio_input_param_bool(in, "on", false);
-    const int64_t seq = sio_input_param_int(in, "seq", 0);
+    const bool target = ex_input_bool(in, "on", false);
+    const int64_t seq = ex_input_int(in, "seq", 0);
     sio_proposal_set_bool(p, "hw.relay_on", target);
     sio_proposal_set_string(p, "hw.last_rx", "applied");
 
@@ -286,19 +311,19 @@ int main(void) {
     const sio_snapshot_t *act_final = sio_engine_snapshot(act_world);
 
     printf("\nFinal Controller: phase=%s retry_count=%lld confirmed_on=%s\n",
-           sio_snapshot_get_string(ctrl_final, "ctrl.phase", ""),
-           (long long)sio_snapshot_get_int(ctrl_final, "ctrl.retry_count", -1),
-           sio_snapshot_get_bool(ctrl_final, "ctrl.confirmed_on", false) ? "true" : "false");
+           ex_snapshot_str(ctrl_final, "ctrl.phase", ""),
+           (long long)ex_snapshot_int(ctrl_final, "ctrl.retry_count", -1),
+           ex_snapshot_bool(ctrl_final, "ctrl.confirmed_on", false) ? "true" : "false");
     printf("Final Actuator  : relay_on=%s rx_attempts=%lld last_rx=%s\n",
-           sio_snapshot_get_bool(act_final, "hw.relay_on", false) ? "true" : "false",
-           (long long)sio_snapshot_get_int(act_final, "hw.rx_attempts", -1),
-           sio_snapshot_get_string(act_final, "hw.last_rx", ""));
+           ex_snapshot_bool(act_final, "hw.relay_on", false) ? "true" : "false",
+           (long long)ex_snapshot_int(act_final, "hw.rx_attempts", -1),
+           ex_snapshot_str(act_final, "hw.last_rx", ""));
 
     const bool ok =
-        strcmp(sio_snapshot_get_string(ctrl_final, "ctrl.phase", ""), "synced") == 0 &&
-        sio_snapshot_get_int(ctrl_final, "ctrl.retry_count", -1) == 2 &&
-        sio_snapshot_get_bool(ctrl_final, "ctrl.confirmed_on", false) &&
-        sio_snapshot_get_bool(act_final, "hw.relay_on", false);
+        strcmp(ex_snapshot_str(ctrl_final, "ctrl.phase", ""), "synced") == 0 &&
+        ex_snapshot_int(ctrl_final, "ctrl.retry_count", -1) == 2 &&
+        ex_snapshot_bool(ctrl_final, "ctrl.confirmed_on", false) &&
+        ex_snapshot_bool(act_final, "hw.relay_on", false);
 
     sio_snapshot_release(ctrl_final);
     sio_snapshot_release(act_final);

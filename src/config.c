@@ -242,10 +242,10 @@ static bool eval_decl_condition(
         return sio_view_changed(view, c->key);
     }
     if (strcmp(c->op, "exists") == 0) {
-        return sio_view_contains(view, c->key);
+        return sio_view_find(view, c->key) != NULL;
     }
     if (strcmp(c->op, "not_exists") == 0) {
-        return !sio_view_contains(view, c->key);
+        return sio_view_find(view, c->key) == NULL;
     }
     if (strcmp(c->op, "payload_exists") == 0) {
         return input && sio_input_param(input, c->key) != NULL;
@@ -301,12 +301,12 @@ static void execute_decl_program(
             continue;
         }
         if (strcmp(act->op, "toggle") == 0) {
-            const bool cur = sio_view_get_bool(view, act->key, false);
+            const bool cur = sio_value_as_bool(sio_view_find(view, act->key), false);
             sio_proposal_set_bool(prop, act->key, !cur);
             continue;
         }
         if (strcmp(act->op, "increment") == 0) {
-            const int64_t cur = sio_view_get_int(view, act->key, 0);
+            const int64_t cur = sio_value_as_int(sio_view_find(view, act->key), 0);
             const int64_t step = act->step;
             /* Checked addition: both directions avoid signed overflow UB. */
             const bool overflow =

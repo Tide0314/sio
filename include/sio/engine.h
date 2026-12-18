@@ -73,14 +73,6 @@ void sio_engine_destroy(sio_engine_t *engine);
 
 const sio_snapshot_t *sio_engine_snapshot(const sio_engine_t *engine);
 
-sio_conflict_policy_t sio_engine_conflict_policy(const sio_engine_t *engine);
-size_t sio_engine_input_rule_count(const sio_engine_t *engine);
-size_t sio_engine_dependent_rule_count(const sio_engine_t *engine);
-sio_status_t sio_engine_get_dependent_rule_order(
-    const sio_engine_t *engine,
-    char ***out_ids,
-    size_t *out_count);
-
 sio_status_t sio_engine_add_input_rule(
     sio_engine_t *engine,
     const sio_input_rule_desc_t *desc,
@@ -108,12 +100,6 @@ sio_status_t sio_engine_set_rule_enabled(
 sio_status_t sio_engine_reconfigure(
     sio_engine_t *engine,
     const sio_world_config_t *new_config,
-    sio_error_t *err);
-
-sio_status_t sio_engine_reconfigure_from_json_string(
-    sio_engine_t *engine,
-    const char *json_text,
-    const sio_rule_registry_t *registry_or_null,
     sio_error_t *err);
 
 /* Returns 0 on OOM/invalid args. Sinks run after the snapshot is committed. */
