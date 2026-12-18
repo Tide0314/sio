@@ -2,6 +2,13 @@
 
 #include <stddef.h>
 
+static bool ex_view_bool(const sio_snapshot_view_t *v, const char *k, bool fb) {
+    return sio_value_as_bool(sio_view_find(v, k), fb);
+}
+static const char *ex_input_str(const sio_input_t *in, const char *k, const char *fb) {
+    return sio_value_as_string(sio_input_param(in, k), fb);
+}
+
 static void rule_user_toggle_switch(
     const sio_snapshot_view_t *view,
     const sio_input_t *input,
@@ -9,7 +16,7 @@ static void rule_user_toggle_switch(
     void *user_data) {
     (void)input;
     (void)user_data;
-    const bool current_switch = sio_view_get_bool(view, "switch.on", false);
+    const bool current_switch = ex_view_bool(view, "switch.on", false);
     sio_proposal_set_bool(prop, "switch.on", !current_switch);
 }
 
@@ -18,7 +25,7 @@ static void rule_sync_light_desired(
     sio_proposal_t *prop,
     void *user_data) {
     (void)user_data;
-    const bool switch_on = sio_view_get_bool(view, "switch.on", false);
+    const bool switch_on = ex_view_bool(view, "switch.on", false);
     sio_proposal_set_bool(prop, "light.desired_on", switch_on);
 }
 
@@ -30,8 +37,8 @@ static void rule_emit_light_command(
     if (!sio_view_changed(view, "light.desired_on")) {
         return;
     }
-    const bool desired_on = sio_view_get_bool(view, "light.desired_on", false);
-    const bool actual_on = sio_view_get_bool(view, "light.actual_on", false);
+    const bool desired_on = ex_view_bool(view, "light.desired_on", false);
+    const bool actual_on = ex_view_bool(view, "light.actual_on", false);
     if (desired_on == actual_on) {
         return;
     }
@@ -53,13 +60,13 @@ static void rule_device_feedback_success(
     sio_proposal_t *prop,
     void *user_data) {
     (void)user_data;
-    bool resolved_actual = sio_view_get_bool(view, "light.desired_on", false);
+    bool resolved_actual = ex_view_bool(view, "light.desired_on", false);
     const sio_value_t *explicit_actual = sio_input_param(input, "actual_on");
     if (explicit_actual && explicit_actual->kind == SIO_VAL_BOOL) {
         resolved_actual = explicit_actual->as.bool_val;
     }
     sio_proposal_set_bool(prop, "light.actual_on", resolved_actual);
-    if (sio_view_contains(view, "light.last_error")) {
+    if (sio_view_find(view, "light.last_error") != NULL) {
         sio_proposal_erase(prop, "light.last_error");
     }
 }
@@ -70,14 +77,14 @@ static void rule_device_feedback_failure(
     sio_proposal_t *prop,
     void *user_data) {
     (void)user_data;
-    const char *reason = sio_input_param_string(input, "reason", "command_failed");
+    const char *reason = ex_input_str(input, "reason", "command_failed");
     sio_proposal_set_string(prop, "light.last_error", reason);
 
     sio_kv_map_t payload;
     sio_kv_map_init(&payload);
     sio_kv_map_set_string(&payload, "reason", reason);
-    sio_kv_map_set_bool(&payload, "desired_on", sio_view_get_bool(view, "light.desired_on", false));
-    sio_kv_map_set_bool(&payload, "actual_on", sio_view_get_bool(view, "light.actual_on", false));
+    sio_kv_map_set_bool(&payload, "desired_on", ex_view_bool(view, "light.desired_on", false));
+    sio_kv_map_set_bool(&payload, "actual_on", ex_view_bool(view, "light.actual_on", false));
     sio_proposal_emit(prop, "device.alert.command_failed", &payload);
     sio_kv_map_free(&payload);
 }

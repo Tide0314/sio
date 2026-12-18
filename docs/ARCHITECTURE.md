@@ -1,4 +1,4 @@
-# SIO Architecture Documentation (Pure C11 v0.7)
+# SIO Architecture Documentation (Pure C11 v0.8)
 
 ## 1. Fundamental Model
 
@@ -41,7 +41,6 @@ Implementation mechanisms—`sio_engine_t`, rule descriptors, `sio_world_config_
 - Internal storage uses `<stdatomic.h>` `atomic_size_t ref_count` (`sio_snapshot_retain` / `sio_snapshot_release`).
 - State keys are partitioned by top-level dot prefix (`switch`, `light`, `diagnostics`, etc.) into reference-counted immutable `sio_shard_t` objects (`sio_kv_map_t` sorted lexicographically for `O(log K)` binary search and deterministic hashing/serialization).
 - `sio_snapshot_derive()` clones **only** shards touched by `sio_snapshot_delta_t`; untouched shards are shared by retaining the existing `sio_shard_t *` pointer.
-- `sio_snapshot_state_digest()` and `sio_snapshot_canonical_digest()` compute deterministic 128-bit FNV-1a hex fingerprints.
 
 ### 2.2 Eight-Step Evolution Semantics (`src/engine.c`)
 
@@ -93,31 +92,30 @@ need durability link `sio::sio sio::persist` explicitly. All checkpoint/recovery
 contracts below apply to that adapter.
 
 - **Atomic Snapshot Checkpoints**: Writes CRC32-framed `SIOC` records to a unique `mkstemp` temp file, `fsync()`s the file, atomically replaces `<path>` (`rename()` on POSIX, `MoveFileExA(REPLACE_EXISTING|WRITE_THROUGH)` on Windows), and propagates `fsync()` failures of the parent directory. `sio_persist_save_checkpoint(path, snap, wal)` stores the WAL generation id and last reflected sequence (the watermark) alongside the caller-supplied snapshot. The caller must supply a snapshot that reflects the intended WAL prefix and must ensure the config used on recovery matches the one that produced the data. The adapter does not bind or interpret configuration identity.
-- **Durable facade**: `sio_durable_world_t` owns a recovered engine plus opened WAL and serializes `evolve`, checkpoint and checkpoint+rotate under one mutex. This removes the manual single-writer orchestration risk for applications using the facade; raw `sio_persist_save_checkpoint`/WAL calls remain single-writer by contract. If a WAL append fails after an in-memory commit, the facade is poisoned and the caller must reopen from checkpoint+WAL.
+- **Persistence primitives are not internally locked**: `sio_persist_*` and `sio_wal_*` operate on caller-owned handles and expect the caller to serialize evolve, WAL append and checkpoint capture itself. There is no durable facade or automatic transaction wrapper; callers compose these primitives in their own owner thread/shell.
 - **Input WAL (`SIOW` v3)**: Frames carry a 32-byte header with generation id, monotonic sequence, length and CRC32. v3 CRC covers the complete header (including `wal_id`/sequence/length, with the CRC field zeroed) plus payload; legacy v2 frames (payload-only CRC) remain readable and may be followed by v3 appends. Writes are staged as one buffer and a failed write/fsync poisons the handle and attempts rollback. During recovery or `sio_wal_open()`, a torn/corrupt trailing record is truncated back to the last complete frame and fsync'd, mid-file corruption is rejected, and recovery skips records at or below a matching checkpoint watermark. If the WAL belongs to a different generation (after `sio_wal_truncate()` following a durable checkpoint), it is replayed from sequence 1. Every non-skipped WAL input must commit during recovery; otherwise recovery fails with the engine's status instead of silently leaving the engine behind.
-- **Optional state digest utility**: `sio_snapshot_state_digest()` / `sio_snapshot_canonical_digest()` remain pure read-only helpers for callers building their own fingerprints. State hashing merges shards in global `strcmp` key order; for >64 shards an allocation-free fallback preserves the same order under OOM. They are not used internally for checkpoint/replay identity.
-- **Integrity boundary**: WAL/checkpoint CRC32 and optional FNV-1a state digests detect accidental corruption only, not malicious tampering. Config identity, signatures/encryption and anti-tamper policy belong to the outer layer.
+- **Integrity boundary**: WAL/checkpoint CRC32 detects accidental corruption only, not malicious tampering. Config/state identity, signatures/encryption and anti-tamper policy belong to the outer layer.
 - **Typed JSON v2**: snapshot/input/output/replay JSON encodes numeric values as `{"$type":"i64"|"f64","$value":"..."}` (decimal string for int64, 16 hex digits of IEEE-754 bits for double) and versions as decimal strings. This preserves kinds and bit patterns exactly. v1 snapshot/input/output/replay documents remain readable for migration; v0.1 WAL frames are not accepted. Config JSON still uses plain JSON numbers for authoring and accepts typed envelopes for exact values.
 
 ---
 
-## 3. Important Assumptions and Trade-offs (C11 v0.7)
+## 3. Important Assumptions and Trade-offs (C11 v0.8)
 
-| Topic | Decision in C11 v0.7 | Trade-off / Rationale |
+| Topic | Decision in C11 v0.8 | Trade-off / Rationale |
 |---|---|---|
 | Dynamic vs static schema | String-keyed sharded maps + `cJSON` | Maximizes v0.1 flexibility (dynamic config, arbitrary replay tapes); for hard real-time embedded targets (e.g., 1ms MCU/V4 loops), keys can be replaced by compile-time enum IDs + double-buffered flat `struct` snapshots with zero `malloc`. |
 | Number precision in JSON | v2 persisted scalars use typed i64/f64 envelopes | Exact int64, double bits, ±0 and NaN payloads round-trip; plain JSON numbers remain convenient for config authoring. cJSON's number printer is only used for config/interchange, never for persisted SIO values. |
 | Concurrency primitives | `pthread_mutex_t` (`Threads::Threads`), C11 `<stdatomic.h>` & `_Thread_local` | Portable on Linux with full ThreadSanitizer happens-before instrumentation. |
-| Memory ownership | Explicit `*_free` / `*_destroy` / `sio_snapshot_release`; owned `user_data` requires clone+destroy pair | 27 test suites, including deterministic randomized property tests, concurrent sink churn, concurrent config edits, WAL header corruption and durable facade recovery, run in CI under AddressSanitizer + LeakSanitizer + UndefinedBehaviorSanitizer and ThreadSanitizer. Hooks that are not paired are rejected; borrowed pointers are never destroyed by SIO. |
+| Memory ownership | Explicit `*_free` / `*_destroy` / `sio_snapshot_release`; owned `user_data` requires clone+destroy pair | 26 test suites, including deterministic randomized property tests, concurrent sink churn, concurrent config edits and WAL header corruption, run in CI under AddressSanitizer + LeakSanitizer + UndefinedBehaviorSanitizer and ThreadSanitizer. Hooks that are not paired are rejected; borrowed pointers are never destroyed by SIO. |
 | Robustness validation | Deterministic randomized round-trip properties + libFuzzer parser/config harness | CI runs a 20k-input persistent-ASan/UBSan fuzz smoke against checked-in seeds, complementing example-driven unit tests. |
 | Performance observability | Optional `sio_bench` microbenchmark (lookup, evolve, serialize, parse) | CI runs quick mode on gcc-release as a reproducible smoke; benchmark numbers are informational, not hard CI thresholds. |
-| Core/adapter boundary | `sio::sio` is the transition kernel; WAL/checkpoint/durable facade live in separate `sio::persist` target | Persistence is opt-in at link time and cannot pull WAL/fsync/cJSON durability code into core-only consumers. |
+| Core/adapter boundary | `sio::sio` is the transition kernel; WAL/checkpoint/recovery primitives live in separate `sio::persist` target | Persistence is opt-in at link time and cannot pull WAL/fsync/cJSON durability code into core-only consumers. |
 | Config identity | Not computed or enforced by core/adapter | Callers that deploy configs independently pin their own config version/hash; this keeps rule descriptors and replay tapes free of digest hooks and policy. |
 | Conflict & cycle policy | Fail-fast atomic abort + static cycle rejection | Preserves pure determinism; temporal feedback loops cross physical time via subsequent `sio_input_t` stimuli. |
 
 ---
 
-## 4. Dynamic Plugin Loading Path (Future v0.7+)
+## 4. Dynamic Plugin Loading Path (Future v0.8+)
 
 Because rules in C11 SIO are already pure C function pointers with explicit `void *user_data` and `clone`/`destroy` hooks (no C++ ABI or exceptions!), Linux `.so` dynamic plugin loading is actually **much simpler** than in C++:
 

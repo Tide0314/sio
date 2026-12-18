@@ -69,22 +69,6 @@ const sio_value_t *sio_input_param(const sio_input_t *input, const char *key) {
     return sio_kv_map_find(&input->payload, key);
 }
 
-bool sio_input_param_bool(const sio_input_t *input, const char *key, bool fallback) {
-    return sio_value_as_bool(sio_input_param(input, key), fallback);
-}
-
-int64_t sio_input_param_int(const sio_input_t *input, const char *key, int64_t fallback) {
-    return sio_value_as_int(sio_input_param(input, key), fallback);
-}
-
-double sio_input_param_double(const sio_input_t *input, const char *key, double fallback) {
-    return sio_value_as_double(sio_input_param(input, key), fallback);
-}
-
-const char *sio_input_param_string(const sio_input_t *input, const char *key, const char *fallback) {
-    return sio_value_as_string(sio_input_param(input, key), fallback);
-}
-
 cJSON *sio_input_to_cjson(const sio_input_t *input) {
     if (!input || !input->type) {
         return NULL;

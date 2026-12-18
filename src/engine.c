@@ -519,7 +519,7 @@ static sio_status_t seed_defaults(
     sio_snapshot_delta_t delta;
     sio_snapshot_delta_init(&delta);
     for (size_t i = 0; i < config->default_state.count; ++i) {
-        if (!sio_snapshot_contains(base, config->default_state.items[i].key)) {
+        if (sio_snapshot_find(base, config->default_state.items[i].key) == NULL) {
             if (sio_kv_map_set(
                     &delta.upserts, config->default_state.items[i].key, &config->default_state.items[i].value) !=
                 SIO_OK) {
@@ -629,75 +629,6 @@ const sio_snapshot_t *sio_engine_snapshot(const sio_engine_t *engine) {
     const sio_snapshot_t *snap = sio_snapshot_retain(eng->published_snapshot);
     pthread_mutex_unlock(&eng->snapshot_mutex);
     return snap;
-}
-
-sio_conflict_policy_t sio_engine_conflict_policy(const sio_engine_t *engine) {
-    if (!engine) {
-        return SIO_CONFLICT_VALUE_MISMATCH;
-    }
-    sio_engine_t *eng = as_mut_engine(engine);
-    pthread_mutex_lock(&eng->config_mutex);
-    const sio_conflict_policy_t p = eng->compiled_world->conflict_policy;
-    pthread_mutex_unlock(&eng->config_mutex);
-    return p;
-}
-
-size_t sio_engine_input_rule_count(const sio_engine_t *engine) {
-    if (!engine) {
-        return 0;
-    }
-    sio_engine_t *eng = as_mut_engine(engine);
-    pthread_mutex_lock(&eng->config_mutex);
-    const size_t c = eng->compiled_world->input_rule_count;
-    pthread_mutex_unlock(&eng->config_mutex);
-    return c;
-}
-
-size_t sio_engine_dependent_rule_count(const sio_engine_t *engine) {
-    if (!engine) {
-        return 0;
-    }
-    sio_engine_t *eng = as_mut_engine(engine);
-    pthread_mutex_lock(&eng->config_mutex);
-    const size_t c = eng->compiled_world->dependent_rule_count;
-    pthread_mutex_unlock(&eng->config_mutex);
-    return c;
-}
-
-sio_status_t sio_engine_get_dependent_rule_order(
-    const sio_engine_t *engine,
-    char ***out_ids,
-    size_t *out_count) {
-    if (!engine || !out_ids || !out_count) {
-        return SIO_ERR_INVALID_ARG;
-    }
-    *out_ids = NULL;
-    *out_count = 0;
-
-    sio_engine_t *eng = as_mut_engine(engine);
-    pthread_mutex_lock(&eng->config_mutex);
-    const size_t n = eng->compiled_world->dependent_rule_count;
-    if (n == 0) {
-        pthread_mutex_unlock(&eng->config_mutex);
-        return SIO_OK;
-    }
-    char **arr = (char **)calloc(n, sizeof(char *));
-    if (!arr) {
-        pthread_mutex_unlock(&eng->config_mutex);
-        return SIO_ERR_OOM;
-    }
-    for (size_t i = 0; i < n; ++i) {
-        arr[i] = sio_strdup(eng->compiled_world->dependent_rules_dag[i].id);
-        if (!arr[i]) {
-            sio_free_string_array(arr, i);
-            pthread_mutex_unlock(&eng->config_mutex);
-            return SIO_ERR_OOM;
-        }
-    }
-    pthread_mutex_unlock(&eng->config_mutex);
-    *out_ids = arr;
-    *out_count = n;
-    return SIO_OK;
 }
 
 static sio_status_t commit_updated_config(
@@ -996,21 +927,6 @@ sio_status_t sio_engine_reconfigure(
 
     pthread_mutex_unlock(&eng->evolve_mutex);
     return SIO_OK;
-}
-
-sio_status_t sio_engine_reconfigure_from_json_string(
-    sio_engine_t *engine,
-    const char *json_text,
-    const sio_rule_registry_t *registry_or_null,
-    sio_error_t *err) {
-    sio_world_config_t *cfg = NULL;
-    sio_status_t st = sio_world_config_from_json_string(json_text, registry_or_null, &cfg, err);
-    if (st != SIO_OK) {
-        return st;
-    }
-    st = sio_engine_reconfigure(engine, cfg, err);
-    sio_world_config_destroy(cfg);
-    return st;
 }
 
 uint64_t sio_engine_add_output_sink(sio_engine_t *engine, sio_output_sink_fn sink, void *user_data) {
@@ -1486,7 +1402,7 @@ static sio_status_t run_evolution_step(
         }
         for (size_t i = 0; i < staged_removals.count; ++i) {
             const char *k = staged_removals.items[i];
-            if (sio_snapshot_contains(current, k)) {
+            if (sio_snapshot_find(current, k) != NULL) {
                 delta.removals[delta.removal_count] = sio_strdup(k);
                 if (!delta.removals[delta.removal_count] ||
                     sio_str_set_add(&changed_set, k) != SIO_OK) {

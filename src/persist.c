@@ -5,7 +5,6 @@
 
 #include <errno.h>
 #include <fcntl.h>
-#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -483,15 +482,6 @@ static sio_status_t load_checkpoint_internal(
         *out_meta = meta;
     }
     return SIO_OK;
-}
-
-sio_status_t sio_persist_load_snapshot(
-    const char *checkpoint_path,
-    const sio_snapshot_t **out_snap,
-    sio_error_t *err) {
-    sio_error_clear(err);
-    sio_checkpoint_meta_t ignored;
-    return load_checkpoint_internal(checkpoint_path, out_snap, &ignored, err);
 }
 
 /*
@@ -1011,161 +1001,4 @@ sio_status_t sio_persist_recover_engine(
     if (out_truncated_tail_ignored) *out_truncated_tail_ignored = truncated;
     *out_engine = eng;
     return SIO_OK;
-}
-
-/* Single-writer durable facade. */
-struct sio_durable_world {
-    pthread_mutex_t mutex;
-    sio_engine_t *engine;
-    sio_wal_t *wal;
-    char *checkpoint_path;
-    char *wal_path;
-    bool failed;
-};
-
-sio_status_t sio_durable_world_open(
-    const sio_world_config_t *config,
-    const sio_snapshot_t *default_initial_or_null,
-    const char *checkpoint_path,
-    const char *wal_path,
-    bool fsync_on_append,
-    sio_durable_world_t **out_world,
-    sio_error_t *err) {
-    if (!config || !checkpoint_path || !wal_path || !out_world) {
-        sio_error_set(err, SIO_ERR_INVALID_ARG, "Invalid argument opening durable world");
-        return SIO_ERR_INVALID_ARG;
-    }
-    *out_world = NULL;
-    sio_durable_world_t *world = (sio_durable_world_t *)calloc(1, sizeof(*world));
-    if (!world) {
-        sio_error_set(err, SIO_ERR_OOM, "Out of memory creating durable world");
-        return SIO_ERR_OOM;
-    }
-    if (pthread_mutex_init(&world->mutex, NULL) != 0) {
-        free(world);
-        sio_error_set(err, SIO_ERR_IO, "Failed to initialize durable world mutex");
-        return SIO_ERR_IO;
-    }
-    world->checkpoint_path = sio_strdup(checkpoint_path);
-    world->wal_path = sio_strdup(wal_path);
-    if (!world->checkpoint_path || !world->wal_path) {
-        sio_durable_world_destroy(world);
-        sio_error_set(err, SIO_ERR_OOM, "Out of memory copying durable world paths");
-        return SIO_ERR_OOM;
-    }
-
-    sio_engine_t *engine = NULL;
-    size_t replayed = 0;
-    bool truncated = false;
-    sio_status_t st = sio_persist_recover_engine(
-        config, default_initial_or_null, checkpoint_path, wal_path, &engine, &replayed, &truncated, err);
-    if (st != SIO_OK) {
-        sio_durable_world_destroy(world);
-        return st;
-    }
-    sio_wal_t *wal = NULL;
-    st = sio_wal_open(wal_path, fsync_on_append, &wal, err);
-    if (st != SIO_OK) {
-        sio_engine_destroy(engine);
-        sio_durable_world_destroy(world);
-        return st;
-    }
-    world->engine = engine;
-    world->wal = wal;
-    *out_world = world;
-    return SIO_OK;
-}
-
-void sio_durable_world_destroy(sio_durable_world_t *world) {
-    if (!world) {
-        return;
-    }
-    if (world->wal) {
-        sio_wal_close(world->wal);
-    }
-    if (world->engine) {
-        sio_engine_destroy(world->engine);
-    }
-    free(world->checkpoint_path);
-    free(world->wal_path);
-    pthread_mutex_destroy(&world->mutex);
-    free(world);
-}
-
-sio_status_t sio_durable_world_evolve(
-    sio_durable_world_t *world,
-    const sio_input_t *input,
-    sio_evolution_result_t *out_result,
-    sio_error_t *err) {
-    if (!world || !input || !out_result) {
-        sio_error_set(err, SIO_ERR_INVALID_ARG, "Invalid argument evolving durable world");
-        return SIO_ERR_INVALID_ARG;
-    }
-    pthread_mutex_lock(&world->mutex);
-    if (world->failed) {
-        pthread_mutex_unlock(&world->mutex);
-        sio_error_set(err, SIO_ERR_IO,
-                      "Durable world is failed after an unlogged commit; destroy and reopen from checkpoint/WAL");
-        return SIO_ERR_IO;
-    }
-    sio_status_t st = sio_engine_evolve(world->engine, input, out_result);
-    if (st != SIO_OK || !out_result->committed) {
-        pthread_mutex_unlock(&world->mutex);
-        return st;
-    }
-    st = sio_wal_append(world->wal, input, err);
-    if (st != SIO_OK) {
-        world->failed = true;
-    }
-    pthread_mutex_unlock(&world->mutex);
-    return st;
-}
-
-const sio_snapshot_t *sio_durable_world_snapshot(const sio_durable_world_t *world) {
-    if (!world) {
-        return NULL;
-    }
-    sio_durable_world_t *w = (sio_durable_world_t *)world;
-    pthread_mutex_lock(&w->mutex);
-    const sio_snapshot_t *snap = sio_engine_snapshot(w->engine);
-    pthread_mutex_unlock(&w->mutex);
-    return snap;
-}
-sio_status_t sio_durable_world_checkpoint(sio_durable_world_t *world, sio_error_t *err) {
-    if (!world) {
-        sio_error_set(err, SIO_ERR_INVALID_ARG, "Invalid durable world");
-        return SIO_ERR_INVALID_ARG;
-    }
-    pthread_mutex_lock(&world->mutex);
-    if (world->failed) {
-        pthread_mutex_unlock(&world->mutex);
-        sio_error_set(err, SIO_ERR_IO, "Durable world is failed; cannot checkpoint");
-        return SIO_ERR_IO;
-    }
-    const sio_snapshot_t *snap = sio_engine_snapshot(world->engine);
-    sio_status_t st = sio_persist_save_checkpoint(world->checkpoint_path, snap, world->wal, err);
-    sio_snapshot_release(snap);
-    pthread_mutex_unlock(&world->mutex);
-    return st;
-}
-
-sio_status_t sio_durable_world_checkpoint_and_rotate(sio_durable_world_t *world, sio_error_t *err) {
-    if (!world) {
-        sio_error_set(err, SIO_ERR_INVALID_ARG, "Invalid durable world");
-        return SIO_ERR_INVALID_ARG;
-    }
-    pthread_mutex_lock(&world->mutex);
-    if (world->failed) {
-        pthread_mutex_unlock(&world->mutex);
-        sio_error_set(err, SIO_ERR_IO, "Durable world is failed; cannot checkpoint");
-        return SIO_ERR_IO;
-    }
-    const sio_snapshot_t *snap = sio_engine_snapshot(world->engine);
-    sio_status_t st = sio_persist_save_checkpoint(world->checkpoint_path, snap, world->wal, err);
-    sio_snapshot_release(snap);
-    if (st == SIO_OK) {
-        st = sio_wal_truncate(world->wal, err);
-    }
-    pthread_mutex_unlock(&world->mutex);
-    return st;
 }

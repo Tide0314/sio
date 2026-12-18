@@ -38,7 +38,7 @@ static void bench_rule_increment(
     void *user_data) {
     (void)input;
     (void)user_data;
-    (void)sio_proposal_set_int(prop, "x", sio_view_get_int(view, "x", 0) + 1);
+    (void)sio_proposal_set_int(prop, "x", sio_value_as_int(sio_view_find(view, "x"), 0) + 1);
 }
 
 static void print_rate(const char *name, size_t operations, double seconds) {
@@ -83,7 +83,7 @@ static void bench_snapshot_lookup(size_t nkeys, size_t nlookups, sio_error_t *er
     uint64_t sum = 0;
     const double t0 = bench_now();
     for (size_t i = 0; i < nlookups; ++i) {
-        sum += (uint64_t)sio_snapshot_get_int(snap, keys[i % cache], -1);
+        sum += (uint64_t)sio_value_as_int(sio_snapshot_find(snap, keys[i % cache]), -1);
     }
     const double t1 = bench_now();
     g_bench_sink += sum;
@@ -194,7 +194,7 @@ int main(int argc, char **argv) {
         return 2;
     }
     sio_error_t err = {0};
-    printf("SIO v0.7 microbenchmark (%s, single-threaded)\n", quick ? "quick" : "full");
+    printf("SIO v0.8 microbenchmark (%s, single-threaded)\n", quick ? "quick" : "full");
     bench_snapshot_lookup(quick ? 5000U : 20000U, quick ? 100000U : 500000U, &err);
     bench_evolve(quick ? 20000U : 100000U, &err);
     bench_serialization(quick ? 1000U : 5000U, quick ? 50U : 200U, &err);
