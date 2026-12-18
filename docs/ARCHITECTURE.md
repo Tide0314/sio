@@ -1,4 +1,4 @@
-# SIO Architecture Documentation (Pure C11 v0.3)
+# SIO Architecture Documentation (Pure C11 v0.4)
 
 ## 1. Fundamental Model
 
@@ -60,6 +60,8 @@ For each `sio_engine_evolve(engine, input, &result)`:
 7. **Atomically publish `S_next`**: Swap `published_snapshot` under `snapshot_mutex` and release the superseded reference.
 8. **Publish `sio_output_t`s**: Retained sink subscriptions are invoked under a `_Thread_local` activity-stack guard strictly **after** Step 7, so sinks calling `sio_engine_snapshot()` observe `S_next` safely. Read-only queries and `replay()` use a separate short-lived config lock and remain callable from callbacks. Synchronous `sio_engine_evolve()` / config mutation / `reconfigure()` re-entry — including nested A→sink→B→sink→A — fails fast with `SIO_ERR_REENTRANT` rather than deadlocking. Removing a sink is synchronous with respect to an in-flight callback on another thread; a sink may remove itself from its own callback, after which no later output in that dispatch reaches it.
 
+`sio_engine_reconfigure()` clones and validates (including cycle detection) the candidate config/DAG before acquiring `evolve_mutex`; only seeding/publication of the already-validated candidate is serialized. This keeps expensive config compilation off the evolution hot path while preserving atomic snapshot+config swap.
+
 If any step in 2–6 fails (including allocation failure inside `sio_proposal_*`), `published_snapshot` stays unchanged and zero outputs are published.
 
 ### 2.3 Acyclic Dependency Graph & Cycle Rejection
@@ -88,20 +90,21 @@ If any step in 2–6 fails (including allocation failure inside `sio_proposal_*`
 
 ---
 
-## 3. Important Assumptions and Trade-offs (C11 v0.3)
+## 3. Important Assumptions and Trade-offs (C11 v0.4)
 
-| Topic | Decision in C11 v0.3 | Trade-off / Rationale |
+| Topic | Decision in C11 v0.4 | Trade-off / Rationale |
 |---|---|---|
 | Dynamic vs static schema | String-keyed sharded maps + `cJSON` | Maximizes v0.1 flexibility (dynamic config, arbitrary replay tapes); for hard real-time embedded targets (e.g., 1ms MCU/V4 loops), keys can be replaced by compile-time enum IDs + double-buffered flat `struct` snapshots with zero `malloc`. |
 | Number precision in JSON | v2 persisted scalars use typed i64/f64 envelopes | Exact int64, double bits, ±0 and NaN payloads round-trip; plain JSON numbers remain convenient for config authoring. cJSON's number printer is only used for config/interchange, never for persisted SIO values. |
 | Concurrency primitives | `pthread_mutex_t` (`Threads::Threads`), C11 `<stdatomic.h>` & `_Thread_local` | Portable on Linux with full ThreadSanitizer happens-before instrumentation. |
-| Memory ownership | Explicit `*_free` / `*_destroy` / `sio_snapshot_release`; owned `user_data` requires clone+destroy pair | 24 test suites, including deterministic randomized property tests and targeted lifecycle tests, run in CI under AddressSanitizer + LeakSanitizer + UndefinedBehaviorSanitizer and ThreadSanitizer. Hooks that are not paired are rejected; borrowed pointers are never destroyed by SIO. |
+| Memory ownership | Explicit `*_free` / `*_destroy` / `sio_snapshot_release`; owned `user_data` requires clone+destroy pair | 25 test suites, including deterministic randomized property tests, concurrent sink churn, and targeted lifecycle tests, run in CI under AddressSanitizer + LeakSanitizer + UndefinedBehaviorSanitizer and ThreadSanitizer. Hooks that are not paired are rejected; borrowed pointers are never destroyed by SIO. |
 | Robustness validation | Deterministic randomized round-trip properties + libFuzzer parser/config harness | CI runs a 20k-input persistent-ASan/UBSan fuzz smoke against checked-in seeds, complementing example-driven unit tests. |
+| Performance observability | Optional `sio_bench` microbenchmark (lookup, evolve, serialize, parse) | CI runs quick mode on gcc-release as a reproducible smoke; benchmark numbers are informational, not hard CI thresholds. |
 | Conflict & cycle policy | Fail-fast atomic abort + static cycle rejection | Preserves pure determinism; temporal feedback loops cross physical time via subsequent `sio_input_t` stimuli. |
 
 ---
 
-## 4. Dynamic Plugin Loading Path (Future v0.3+)
+## 4. Dynamic Plugin Loading Path (Future v0.4+)
 
 Because rules in C11 SIO are already pure C function pointers with explicit `void *user_data` and `clone`/`destroy` hooks (no C++ ABI or exceptions!), Linux `.so` dynamic plugin loading is actually **much simpler** than in C++:
 

@@ -1070,21 +1070,24 @@ sio_status_t sio_engine_reconfigure(
         sio_error_set(err, SIO_ERR_REENTRANT, "Cannot reconfigure engine synchronously inside OutputSink");
         return SIO_ERR_REENTRANT;
     }
-    sio_engine_t *eng = engine;
-    pthread_mutex_lock(&eng->evolve_mutex);
-
+    /* Cloning and validating the candidate config/DAG is independent of the
+       live engine. Do the expensive work before taking evolve_mutex so
+       concurrent evolution and sink dispatch are not blocked by compilation;
+       only publication of the already-validated candidate is serialized. */
     sio_world_config_t *next_cfg = sio_world_config_clone(new_config);
     if (!next_cfg) {
-        pthread_mutex_unlock(&eng->evolve_mutex);
+        sio_error_set(err, SIO_ERR_OOM, "Out of memory cloning world config for reconfigure");
         return SIO_ERR_OOM;
     }
     sio_compiled_world_t *next_cw = NULL;
     sio_status_t st = compile_world_config(next_cfg, &next_cw, err);
     if (st != SIO_OK) {
         sio_world_config_destroy(next_cfg);
-        pthread_mutex_unlock(&eng->evolve_mutex);
         return st;
     }
+
+    sio_engine_t *eng = engine;
+    pthread_mutex_lock(&eng->evolve_mutex);
 
     pthread_mutex_lock(&eng->snapshot_mutex);
     const sio_snapshot_t *cur = sio_snapshot_retain(eng->published_snapshot);
