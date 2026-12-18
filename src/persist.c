@@ -192,7 +192,6 @@ static uint64_t make_wal_id(void) {
 static char *checkpoint_json(
     const sio_snapshot_t *snap,
     const sio_wal_t *wal,
-    const char *config_digest,
     sio_error_t *err) {
     cJSON *root = sio_snapshot_to_cjson(snap);
     if (!root) {
@@ -213,9 +212,6 @@ static char *checkpoint_json(
         bool ok =
             cJSON_AddStringToObject(wm, "wal_id", id_buf) != NULL &&
             cJSON_AddStringToObject(wm, "seq", seq_buf) != NULL;
-        if (ok && config_digest) {
-            ok = cJSON_AddStringToObject(wm, "config_digest", config_digest) != NULL;
-        }
         if (!ok) {
             cJSON_Delete(wm);
             cJSON_Delete(root);
@@ -247,13 +243,12 @@ static sio_status_t save_checkpoint_internal(
     const char *checkpoint_path,
     const sio_snapshot_t *snap,
     sio_wal_t *wal,
-    const char *config_digest,
     sio_error_t *err) {
     if (!checkpoint_path || checkpoint_path[0] == '\0' || !snap) {
         sio_error_set(err, SIO_ERR_INVALID_ARG, "Invalid arguments saving checkpoint");
         return SIO_ERR_INVALID_ARG;
     }
-    char *json = checkpoint_json(snap, wal, config_digest, err);
+    char *json = checkpoint_json(snap, wal, err);
     if (!json) {
         return err && err->code != SIO_OK ? err->code : SIO_ERR_OOM;
     }
@@ -334,7 +329,7 @@ sio_status_t sio_persist_save_snapshot(
     const sio_snapshot_t *snap,
     sio_error_t *err) {
     sio_error_clear(err);
-    return save_checkpoint_internal(checkpoint_path, snap, NULL, NULL, err);
+    return save_checkpoint_internal(checkpoint_path, snap, NULL, err);
 }
 
 static sio_status_t prepare_wal_for_checkpoint(sio_wal_t *wal, sio_error_t *err) {
@@ -366,41 +361,13 @@ sio_status_t sio_persist_save_checkpoint(
     if (wst != SIO_OK) {
         return wst;
     }
-    return save_checkpoint_internal(checkpoint_path, snap, wal, NULL, err);
-}
-
-sio_status_t sio_persist_save_engine_checkpoint(
-    const char *checkpoint_path,
-    const sio_engine_t *engine,
-    sio_wal_t *wal,
-    sio_error_t *err) {
-    sio_error_clear(err);
-    if (!checkpoint_path || checkpoint_path[0] == '\0' || !engine || !wal) {
-        sio_error_set(err, SIO_ERR_INVALID_ARG, "Invalid arguments saving engine checkpoint");
-        return SIO_ERR_INVALID_ARG;
-    }
-    const sio_snapshot_t *snap = sio_engine_snapshot(engine);
-    if (!snap) {
-        sio_error_set(err, SIO_ERR_INVALID_ARG, "Engine has no snapshot to checkpoint");
-        return SIO_ERR_INVALID_ARG;
-    }
-    char digest[33];
-    sio_engine_config_digest(engine, digest);
-    const sio_status_t wst = prepare_wal_for_checkpoint(wal, err);
-    sio_status_t st = wst;
-    if (st == SIO_OK) {
-        st = save_checkpoint_internal(checkpoint_path, snap, wal, digest, err);
-    }
-    sio_snapshot_release(snap);
-    return st;
+    return save_checkpoint_internal(checkpoint_path, snap, wal, err);
 }
 
 typedef struct {
     bool has_watermark;
     uint64_t wal_id;
     uint64_t seq;
-    bool has_config_digest;
-    char config_digest[33];
 } sio_checkpoint_meta_t;
 
 static sio_status_t load_checkpoint_internal(
@@ -510,28 +477,6 @@ static sio_status_t load_checkpoint_internal(
             return SIO_ERR_JSON_PARSE;
         }
         meta.has_watermark = true;
-        const cJSON *cd = cJSON_GetObjectItemCaseSensitive(wm, "config_digest");
-        if (cd) {
-            bool digest_ok = cJSON_IsString(cd) && cd->valuestring && strlen(cd->valuestring) == 32;
-            if (digest_ok) {
-                for (size_t i = 0; i < 32; ++i) {
-                    const char c = cd->valuestring[i];
-                    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
-                        digest_ok = false;
-                        break;
-                    }
-                }
-            }
-            if (!digest_ok) {
-                cJSON_Delete(root);
-                sio_snapshot_release(*out_snap);
-                *out_snap = NULL;
-                sio_error_set(err, SIO_ERR_JSON_PARSE, "Invalid config_digest in checkpoint watermark");
-                return SIO_ERR_JSON_PARSE;
-            }
-            memcpy(meta.config_digest, cd->valuestring, 33);
-            meta.has_config_digest = true;
-        }
     }
     cJSON_Delete(root);
     if (out_meta) {
@@ -956,18 +901,6 @@ sio_status_t sio_persist_recover_engine(
     if (!eng) {
         return err && err->code != SIO_OK ? err->code : SIO_ERR_OOM;
     }
-    if (meta.has_config_digest) {
-        char actual_digest[33];
-        sio_engine_config_digest(eng, actual_digest);
-        if (strcmp(actual_digest, meta.config_digest) != 0) {
-            sio_error_set(
-                err,
-                SIO_ERR_CONFIG_MISMATCH,
-                "Checkpoint config digest does not match the supplied config");
-            sio_engine_destroy(eng);
-            return SIO_ERR_CONFIG_MISMATCH;
-        }
-    }
     if (!wal_path_or_null) {
         *out_engine = eng;
         return SIO_OK;
@@ -1188,6 +1121,16 @@ sio_status_t sio_durable_world_evolve(
     return st;
 }
 
+const sio_snapshot_t *sio_durable_world_snapshot(const sio_durable_world_t *world) {
+    if (!world) {
+        return NULL;
+    }
+    sio_durable_world_t *w = (sio_durable_world_t *)world;
+    pthread_mutex_lock(&w->mutex);
+    const sio_snapshot_t *snap = sio_engine_snapshot(w->engine);
+    pthread_mutex_unlock(&w->mutex);
+    return snap;
+}
 sio_status_t sio_durable_world_checkpoint(sio_durable_world_t *world, sio_error_t *err) {
     if (!world) {
         sio_error_set(err, SIO_ERR_INVALID_ARG, "Invalid durable world");
@@ -1199,8 +1142,9 @@ sio_status_t sio_durable_world_checkpoint(sio_durable_world_t *world, sio_error_
         sio_error_set(err, SIO_ERR_IO, "Durable world is failed; cannot checkpoint");
         return SIO_ERR_IO;
     }
-    sio_status_t st = sio_persist_save_engine_checkpoint(
-        world->checkpoint_path, world->engine, world->wal, err);
+    const sio_snapshot_t *snap = sio_engine_snapshot(world->engine);
+    sio_status_t st = sio_persist_save_checkpoint(world->checkpoint_path, snap, world->wal, err);
+    sio_snapshot_release(snap);
     pthread_mutex_unlock(&world->mutex);
     return st;
 }
@@ -1216,22 +1160,12 @@ sio_status_t sio_durable_world_checkpoint_and_rotate(sio_durable_world_t *world,
         sio_error_set(err, SIO_ERR_IO, "Durable world is failed; cannot checkpoint");
         return SIO_ERR_IO;
     }
-    sio_status_t st = sio_persist_save_engine_checkpoint(
-        world->checkpoint_path, world->engine, world->wal, err);
+    const sio_snapshot_t *snap = sio_engine_snapshot(world->engine);
+    sio_status_t st = sio_persist_save_checkpoint(world->checkpoint_path, snap, world->wal, err);
+    sio_snapshot_release(snap);
     if (st == SIO_OK) {
         st = sio_wal_truncate(world->wal, err);
     }
     pthread_mutex_unlock(&world->mutex);
     return st;
-}
-
-const sio_snapshot_t *sio_durable_world_snapshot(const sio_durable_world_t *world) {
-    if (!world) {
-        return NULL;
-    }
-    sio_durable_world_t *w = (sio_durable_world_t *)world;
-    pthread_mutex_lock(&w->mutex);
-    const sio_snapshot_t *snap = sio_engine_snapshot(w->engine);
-    pthread_mutex_unlock(&w->mutex);
-    return snap;
 }

@@ -1,8 +1,8 @@
-# SIO — Snapshot-Input-Output (`v0.6 Experimental C11 Prototype`)
+# SIO — Snapshot-Input-Output (`v0.7 Experimental C11 Prototype`)
 
 [![CI](https://github.com/Tide0314/sio/actions/workflows/ci.yml/badge.svg)](https://github.com/Tide0314/sio/actions/workflows/ci.yml)
 
-> **Status**: Experimental architectural prototype (`v0.6`, MIT License). Validated on Linux (`-std=c11 -Wall -Wextra -Wpedantic -Werror`) under ASan/UBSan/LSan and ThreadSanitizer.
+> **Status**: Experimental architectural prototype (`v0.7`, MIT License). Validated on Linux (`-std=c11 -Wall -Wextra -Wpedantic -Werror`) under ASan/UBSan/LSan and ThreadSanitizer.
 
 SIO is an experimental **pure C11** software architecture that models an application as a **logical world** existing as an immutable snapshot, receiving external influences (`sio_input_t`), evolving deterministically according to defined laws (`F`), and producing external effects (`sio_output_t`).
 
@@ -30,9 +30,24 @@ There are **exactly three fundamental elements** in the SIO programming model:
 - **One transition, one world state**: `(S_next, Outputs) = F(S_current, Input)` remains the only mutation path. No entity objects, hidden polling loops, or background threads in the core.
 - **Synchronous callback semantics**: per engine, one evolution at a time holds `evolve_mutex` through rule evaluation, commit and output dispatch. A sink therefore observes exactly the snapshot its output belongs to. Read-only queries are allowed from callbacks; mutating/re-entrant calls fail fast with `SIO_ERR_REENTRANT`.
 - **Persistence is an adapter, not the core**: `sio::sio` is the pure transition kernel. WAL/checkpoint/recovery live in the separately linked `sio::persist` target; applications that do not need crash recovery do not depend on it.
+- **Config identity is an outer-layer concern**: the core does not compute or enforce configuration fingerprints. Callers that need drift detection pin their own config version/hash before recovery or replay.
 - **Zero-malloc mode stays opt-in per world**: `static_world` remains a fixed-size, caller-buffer implementation; no heap allocation is introduced there.
 - **Non-goals for the core**: built-in cryptography/authentication, dynamic plugin loading, schema code generation, RPC/networking, and high-throughput asynchronous output pipelines. These belong in adapters or future separate layers.
 - **Feature budget**: new core surface must protect the model or determinism; operational conveniences should live behind adapters/tests/docs rather than expand `sio::sio`.
+
+### Guarantee Matrix
+
+| Concern | `sio::sio` kernel | `sio::persist` adapter | Caller / outer layer |
+|---|---|---|---|
+| Deterministic transition, conflict/invariant handling, atomic commit, post-commit outputs | Guarantees | — | Supplies inputs/rules |
+| Snapshot/result ownership, lifetime, OOM error returns | Guarantees | Uses | Frees results per API |
+| Callback re-entrancy and single-writer engine serialization | Guarantees | Serializes facade calls | Does not share one engine across writers without API rules |
+| Config identity / version matching for checkpoints, WAL or replay tapes | Not provided | Does not enforce | **Caller pins and verifies** (config hash/version) |
+| WAL framing, record CRC, watermark skip, torn-tail repair, atomic checkpoint replace | — | Guarantees | Chooses paths, fsync/backup policy |
+| Filesystem/hardware crash tolerance, backups, replication | — | Best-effort per POSIX fsync contract | **Caller/platform** |
+| Authentication, signatures, encryption, anti-tamper | — | Not provided | **Outer security layer** |
+| Retries, compensation, timers, worker pools, multi-world scheduling | — | — | **Caller / imperative shell** |
+| Plugin loading, code identity, schema code generation, config migration | Not provided | — | **Build/tooling layer** |
 
 ---
 
@@ -118,7 +133,7 @@ cmake --install build --prefix /usr/local
 ./build/sio_epoll_gateway
 ```
 
-### Durability, Typed JSON & Callback Lifetimes (v0.6)
+### Durability, Typed JSON & Callback Lifetimes (v0.7)
 
 Everything in this section that mentions WAL/checkpoints belongs to the optional
 `sio::persist` adapter; the core `sio::sio` library exposes only the transition
@@ -143,29 +158,21 @@ kernel, snapshots, config, and static world.
   in `wal_id` can no longer look like a new generation and duplicate replay.
   Legacy v2 frames remain readable and can be followed by v3 appends; v0.1 WAL
   files are not supported.
-- **Config-bound checkpoints**: `sio_engine_config_digest(engine, hex)` computes
-  a deterministic 128-bit fingerprint of the active compiled world (policy,
-  defaults, rule ids/triggers/writes/dependencies/enabled flags, invariant ids,
-  and optional `digest_user_data` semantic fingerprints). Declarative JSON
-  rules/invariants automatically contribute their actions, conditions, emitted
-  payloads and invariant thresholds. Save with
-  `sio_persist_save_engine_checkpoint(path, engine, wal, &err)` and
-  recovery rejects a different configuration with `SIO_ERR_CONFIG_MISMATCH`
-  before replaying WAL inputs. Custom C callbacks with opaque `user_data` should
-  provide `digest_user_data` or pin plugin/module hashes alongside it.
-  For serialized evolve/checkpoint/WAL rotation use `sio_durable_world_t`
-  (`sio_durable_world_open/evolve/checkpoint/checkpoint_and_rotate`): one mutex
-  covers snapshot capture, config digest and WAL watermark. The lower-level
-  `sio_persist_save_engine_checkpoint` and raw WAL APIs remain single-writer
-  when called directly.
-- **Replay tape config binding**: `sio_replay_tape_bind_engine()` stores the
-  engine config digest in the tape (optional JSON field `config_digest`);
-  `sio_engine_replay_tape()` rejects a bound tape whose digest no longer
-  matches with `SIO_ERR_CONFIG_MISMATCH`. Unbound legacy tapes retain the old
-  behavior.
-- **Deterministic state digest under OOM**: `sio_snapshot_state_digest()` uses
-  allocation-free global-order fallback for >64 shards when the cursor table
-  cannot be allocated, so memory pressure cannot change the digest value.
+- **Config identity belongs to the caller**: checkpoints, WAL and replay tapes
+  store state/inputs, not rule identity. If a checkpoint/WAL/tape may be loaded
+  with a different configuration, the outer layer must pin a config version or
+  fingerprint (for example a hash of the JSON config file or plugin manifest)
+  and verify it before calling recover/replay. The core no longer computes
+  config digests or embeds config identity in tapes.
+- **Durable facade**: for serialized evolve/checkpoint/WAL rotation use
+  `sio_durable_world_t` (`sio_durable_world_open/evolve/checkpoint/
+  checkpoint_and_rotate`): one mutex covers snapshot capture and WAL watermark.
+  Low-level `sio_persist_save_checkpoint` and raw WAL APIs remain single-writer
+  when called directly. Checkpoint save takes a snapshot explicitly.
+- **Optional state digest utility**: `sio_snapshot_state_digest()` and
+  `sio_snapshot_canonical_digest()` remain pure read-only helpers for callers
+  building their own fingerprints; they are not used internally for checkpoint
+  or replay identity.
 - **Callback ownership**: the call that removes an output sink waits for that
   subscription's in-flight callback from another thread, and a sink may remove
   itself in its own callback; no later output in that dispatch observes the
@@ -256,7 +263,7 @@ For design details, ownership conventions, assumptions, trade-offs, plugin strat
 
 ---
 
-## Roadmap (`v0.6+`)
+## Roadmap (`v0.7+`)
 
 - **Dynamic C Plugin Loader**: `dlopen`/`dlsym` ABI boundary integrated with `sio_rule_registry_t` and plugin hash pinning in `sio_replay_tape_t`.
 - **Fuzzing & Static Analysis**: `libFuzzer` harnesses for JSON parsers, WAL recovery, and evolution sequences.

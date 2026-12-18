@@ -41,27 +41,6 @@ sio_status_t sio_persist_save_checkpoint(
     sio_wal_t *wal,
     sio_error_t *err);
 
-/*
- * Engine-level checkpoint: snapshots `engine` and binds the checkpoint both to
- * the WAL watermark and to sio_engine_config_digest(engine). Recovery with this
- * checkpoint rejects a different configuration with SIO_ERR_CONFIG_MISMATCH.
- * Prefer this over sio_persist_save_checkpoint when recovery must detect
- * rule/config drift. The WAL is fsync'd first and the snapshot is retained
- * internally for the duration of the save.
- *
- * Concurrency contract: the caller must serialize this call with respect to
- * sio_engine_evolve/reconfigure/mutation on the engine and with respect to
- * sio_wal_append/truncate on the WAL. Snapshot, config digest and WAL
- * watermark are captured as separate steps, so concurrent writers can produce
- * a checkpoint that describes no single point in time. sio_wal_t is not
- * internally synchronized; the same rule applies to sio_persist_save_checkpoint.
- */
-sio_status_t sio_persist_save_engine_checkpoint(
-    const char *checkpoint_path,
-    const sio_engine_t *engine,
-    sio_wal_t *wal,
-    sio_error_t *err);
-
 sio_status_t sio_persist_load_snapshot(
     const char *checkpoint_path,
     const sio_snapshot_t **out_snap,
@@ -85,9 +64,9 @@ void sio_wal_close(sio_wal_t *wal);
 /*
  * Recovers a world engine from an optional checkpoint file and optional WAL file:
  * - If checkpoint_path exists, restores its snapshot as base; otherwise uses default_initial_or_null.
- * - If the checkpoint was written by sio_persist_save_engine_checkpoint and the
- *   supplied config's digest differs from the stored config_digest, recovery
- *   returns SIO_ERR_CONFIG_MISMATCH before replaying WAL inputs.
+ *   Matching the supplied config to the configuration that produced the
+ *   checkpoint/WAL is the caller's responsibility (e.g. pin a config version
+ *   or hash in the outer layer); the adapter does not interpret config semantics.
  * - If the checkpoint has a WAL watermark, records whose wal_id matches it and
  *   seq <= watermark are skipped.
  *   A WAL with a different wal_id is treated as a new generation and replayed
@@ -113,9 +92,10 @@ sio_status_t sio_persist_recover_engine(
 /*
  * Single-writer durable facade. Owns one recovered engine and one opened WAL
  * and serializes evolve, checkpoint and WAL rotation with an internal mutex,
- * so snapshot/config-digest/watermark capture cannot race with facade users.
- * Paths are copied. open() performs sio_persist_recover_engine() followed by
- * sio_wal_open(fsync_on_append).
+ * so snapshot/watermark capture cannot race with facade users. Paths are
+ * copied. open() performs sio_persist_recover_engine() followed by
+ * sio_wal_open(fsync_on_append). The caller is responsible for supplying the
+ * same config that produced the checkpoint/WAL.
  *
  * evolve() runs engine evolution first and, only if it commits, appends the
  * same input to the WAL. A transient/failed evolve is not logged. If the WAL
