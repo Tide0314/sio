@@ -1,0 +1,143 @@
+# SIO — Snapshot-Input-Output (`v0.1 Experimental C11 Prototype`)
+
+[![CI](https://github.com/Tide0314/sio/actions/workflows/ci.yml/badge.svg)](https://github.com/Tide0314/sio/actions/workflows/ci.yml)
+
+> **Status**: Experimental architectural prototype (`v0.1`, MIT License). Validated on Linux (`-std=c11 -Wall -Wextra -Wpedantic -Werror`) under ASan/UBSan/LSan and ThreadSanitizer.
+
+SIO is an experimental **pure C11** software architecture that models an application as a **logical world** existing as an immutable snapshot, receiving external influences (`sio_input_t`), evolving deterministically according to defined laws (`F`), and producing external effects (`sio_output_t`).
+
+```text
+(S_next, Outputs) = F(S_current, Input)
+```
+
+There are **exactly three fundamental elements** in the SIO programming model:
+
+1. **World Snapshot** (`const sio_snapshot_t *`) — opaque, reference-counted, immutable authoritative logical state.
+2. **World Input** (`sio_input_t`) — pure-data external influences entering the world.
+3. **World Output** (`sio_output_t`) — pure-data external effects leaving the world strictly after commit.
+
+---
+
+## When to Use / When Not to Use
+
+- **Great fit**: Control-plane state machines, IoT/edge device orchestration (separating desired commands from physical feedback), diagnostic/alarm rule engines, configuration centers, and deterministic offline replay/simulation.
+- **Not designed for**: Large persistent CRUD/analytics datasets, high-throughput stateless packet forwarding, or raw audio/video media streaming pipelines (keep those in the imperative shell around SIO worlds).
+
+---
+
+## Repository Layout
+
+```text
+sio/
+├── .github/workflows/ci.yml     # GCC/Clang Release + ASan/UBSan + TSan CI
+├── CMakeLists.txt               # C11 build, CTest, and CMake package install()
+├── cmake/sioConfig.cmake.in
+├── LICENSE                      # MIT License
+├── CONTRIBUTING.md
+├── README.md
+├── docs/
+│   └── ARCHITECTURE.md          # C11 architecture, ownership rules, trade-offs & scaling
+├── third_party/cjson/           # Vendored MIT-licensed cJSON v1.7.17
+├── include/sio/
+│   ├── error.h                  # sio_status_t, sio_error_t, string helpers
+│   ├── value.h                  # Typed scalar sio_value_t & sorted sio_kv_map_t
+│   ├── snapshot.h               # Opaque immutable sio_snapshot_t + read-only sio_snapshot_view_t
+│   ├── input.h                  # sio_input_t & sio_replay_tape_t JSON serialization
+│   ├── output.h                 # sio_output_t & sio_output_sink_fn
+│   ├── rule.h                   # sio_proposal_t, input/dependent rule descriptors, invariants
+│   ├── config.h                 # sio_world_config_t & sio_rule_registry_t (JSON dynamic config)
+│   ├── engine.h                 # sio_engine_t (8-step atomic evolution & deterministic replay)
+│   ├── static_world.h           # Zero-malloc double-buffered C struct kernel + uint64 bitmasks
+│   └── persist.h                # Crash-safe atomic snapshot checkpoint + CRC32 WAL recovery
+├── src/
+│   ├── internal.h
+│   ├── value.c
+│   ├── snapshot.c
+│   ├── input.c
+│   ├── output.c
+│   ├── config.c
+│   ├── engine.c
+│   ├── static_world.c
+│   └── persist.c
+├── examples/
+│   ├── smart_light/             # Desired vs. actual physical state + failure feedback + replay
+│   ├── multi_world_timer/       # Multi-world Output->Input composition + explicit timer retries
+│   └── epoll_gateway/           # Real Linux epoll + timerfd + socketpair zero-malloc shell
+└── tests/
+    └── test_sio.c               # 16 CTest suites (including static world, WAL recovery & TSan)
+```
+
+---
+
+## Build, Test & Install (Linux / CMake / C11)
+
+Prerequisites: CMake >= 3.20 and a C11 compiler with POSIX Threads (`Threads::Threads`) + `<stdatomic.h>` support (`gcc 13.3` / `clang`).
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j$(nproc)
+ctest --test-dir build --output-on-failure
+```
+
+Install and consume via CMake `find_package(sio CONFIG REQUIRED)`:
+
+```bash
+cmake --install build --prefix /usr/local
+```
+
+### Run the Example Applications
+
+```bash
+./build/sio_smart_light
+./build/sio_smart_light --interactive
+./build/sio_multi_world_timer
+./build/sio_epoll_gateway
+```
+
+---
+
+## Smart Light World Walkthrough
+
+Initial snapshot (`v0`):
+
+- `switch.on = false`
+- `light.desired_on = false`
+- `light.actual_on = false`
+
+1. Input `user.switch.toggle`:
+   - `user_toggle_switch` flips `switch.on = true`.
+   - `sync_light_desired` propagates `switch.on -> light.desired_on = true`.
+   - `emit_light_command` emits `device.command.turn_on`.
+   - Committed snapshot (`v1`): `switch.on = true`, `light.desired_on = true`, `light.actual_on = false`. Physical command emission does **not** assume physical success.
+2. Input `device.feedback.failure` (`reason: "relay_timeout"`):
+   - `light.actual_on` remains `false`, `light.last_error = "relay_timeout"`, and `device.alert.command_failed` is emitted.
+3. Input `device.feedback.success`:
+   - `light.actual_on` converges to `true` and `light.last_error` is cleared.
+
+---
+
+## Minimal Public C11 API Example
+
+```c
+#include "sio/engine.h"
+
+static void on_toggle(const sio_snapshot_view_t *v, const sio_input_t *in, sio_proposal_t *p, void *ud) {
+    (void)in; (void)ud;
+    sio_proposal_set_bool(p, "switch.on", !sio_view_get_bool(v, "switch.on", false));
+}
+
+static void on_switch_changed(const sio_snapshot_view_t *v, sio_proposal_t *p, void *ud) {
+    (void)ud;
+    sio_proposal_set_bool(p, "light.desired_on", sio_view_get_bool(v, "switch.on", false));
+}
+```
+
+For design details, ownership conventions, assumptions, trade-offs, plugin strategy, and scalability notes, see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+
+---
+
+## Roadmap (`v0.2+`)
+
+- **Dynamic C Plugin Loader**: `dlopen`/`dlsym` ABI boundary integrated with `sio_rule_registry_t` and plugin hash pinning in `sio_replay_tape_t`.
+- **Fuzzing & Static Analysis**: `libFuzzer` harnesses for JSON parsers, WAL recovery, and evolution sequences.
+- **Schema Codegen**: Generate `sio_static_schema_t` descriptors and typed C getters directly from YAML/JSON world schemas.

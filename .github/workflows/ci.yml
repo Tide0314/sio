@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: gcc-release
+            cc: gcc
+            build_type: Release
+            cflags: ""
+          - name: clang-release
+            cc: clang
+            build_type: Release
+            cflags: ""
+          - name: gcc-asan-ubsan
+            cc: gcc
+            build_type: Debug
+            cflags: "-fsanitize=address,undefined -fno-omit-frame-pointer"
+          - name: gcc-tsan
+            cc: gcc
+            build_type: Debug
+            cflags: "-fsanitize=thread -fno-omit-frame-pointer"
+
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ${{ matrix.cc }}
+
+      - name: Configure
+        env:
+          CC: ${{ matrix.cc }}
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} -DCMAKE_C_FLAGS="${{ matrix.cflags }}"
+
+      - name: Build
+        run: cmake --build build -j$(nproc)
+
+      - name: Test
+        run: |
+          if [[ "${{ matrix.cflags }}" == *"fsanitize=thread"* ]]; then
+            setarch x86_64 -R ctest --test-dir build --output-on-failure
+          else
+            ctest --test-dir build --output-on-failure
+          fi
+
+      - name: Run examples
+        run: |
+          if [[ "${{ matrix.cflags }}" == *"fsanitize=thread"* ]]; then
+            setarch x86_64 -R ./build/sio_smart_light
+            setarch x86_64 -R ./build/sio_multi_world_timer
+            setarch x86_64 -R ./build/sio_epoll_gateway
+          else
+            ./build/sio_smart_light
+            ./build/sio_multi_world_timer
+            ./build/sio_epoll_gateway
+          fi

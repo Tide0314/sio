@@ -1,0 +1,148 @@
+cmake_minimum_required(VERSION 3.20)
+project(sio VERSION 0.1.0 LANGUAGES C)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+
+option(SIO_BUILD_EXAMPLES "Build SIO example applications" ON)
+option(SIO_BUILD_TESTS "Build SIO unit tests" ON)
+
+include(CTest)
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
+
+find_package(Threads REQUIRED)
+
+add_library(sio_cjson STATIC
+    third_party/cjson/cJSON.c
+)
+target_include_directories(sio_cjson
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/third_party/cjson>
+)
+
+add_library(sio STATIC
+    src/value.c
+    src/snapshot.c
+    src/input.c
+    src/output.c
+    src/config.c
+    src/engine.c
+    src/static_world.c
+    src/persist.c
+)
+
+add_library(sio::sio ALIAS sio)
+
+target_include_directories(sio
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+)
+
+target_link_libraries(sio
+    PUBLIC
+        Threads::Threads
+    PRIVATE
+        sio_cjson
+        m
+)
+
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(sio PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endif()
+
+install(TARGETS sio sio_cjson
+    EXPORT sioTargets
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+)
+
+install(DIRECTORY include/sio
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+)
+
+install(EXPORT sioTargets
+    FILE sioTargets.cmake
+    NAMESPACE sio::
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/sio
+)
+
+configure_package_config_file(
+    ${CMAKE_CURRENT_SOURCE_DIR}/cmake/sioConfig.cmake.in
+    ${CMAKE_CURRENT_BINARY_DIR}/sioConfig.cmake
+    INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/sio
+)
+
+write_basic_package_version_file(
+    ${CMAKE_CURRENT_BINARY_DIR}/sioConfigVersion.cmake
+    VERSION ${PROJECT_VERSION}
+    COMPATIBILITY SameMajorVersion
+)
+
+install(FILES
+    ${CMAKE_CURRENT_BINARY_DIR}/sioConfig.cmake
+    ${CMAKE_CURRENT_BINARY_DIR}/sioConfigVersion.cmake
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/sio
+)
+
+if(SIO_BUILD_EXAMPLES)
+    add_executable(sio_smart_light
+        examples/smart_light/smart_light_world.c
+        examples/smart_light/main.c
+    )
+    target_link_libraries(sio_smart_light PRIVATE sio::sio)
+    if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(sio_smart_light PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+
+    add_executable(sio_multi_world_timer
+        examples/multi_world_timer/main.c
+    )
+    target_link_libraries(sio_multi_world_timer PRIVATE sio::sio)
+    if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(sio_multi_world_timer PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+
+    add_executable(sio_epoll_gateway
+        examples/epoll_gateway/main.c
+    )
+    target_link_libraries(sio_epoll_gateway PRIVATE sio::sio)
+    if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(sio_epoll_gateway PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+endif()
+
+if(BUILD_TESTING AND SIO_BUILD_TESTS)
+    add_executable(sio_tests
+        tests/test_sio.c
+        examples/smart_light/smart_light_world.c
+    )
+    target_link_libraries(sio_tests PRIVATE sio::sio)
+    target_include_directories(sio_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/examples/smart_light)
+    if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(sio_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
+
+    foreach(test_case
+        snapshot_immutability
+        state_evolution
+        dependency_propagation
+        cycle_rejection
+        atomic_commit
+        conflict_detection
+        dynamic_configuration
+        snapshot_serialization
+        deterministic_replay
+        output_generation
+        failure_feedback
+        sink_reentrancy_guard
+        strict_config_validation
+        concurrent_evolution
+        static_world_zero_malloc
+        persistence_checkpoint_wal
+    )
+        add_test(NAME sio.${test_case} COMMAND sio_tests --case=${test_case})
+    endforeach()
+endif()

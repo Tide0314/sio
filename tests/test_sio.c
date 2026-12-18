@@ -1,0 +1,1642 @@
+#include "sio/config.h"
+#include "sio/engine.h"
+#include "sio/input.h"
+#include "sio/output.h"
+#include "sio/persist.h"
+#include "sio/rule.h"
+#include "sio/snapshot.h"
+#include "sio/static_world.h"
+#include "sio/value.h"
+#include "smart_light_world.h"
+
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#define SIO_ASSERT(cond)                                                                         \
+    do {                                                                                         \
+        if (!(cond)) {                                                                           \
+            fprintf(stderr, "Assertion failed: %s at %s:%d\n", #cond, __FILE__, __LINE__);       \
+            exit(1);                                                                             \
+        }                                                                                        \
+    } while (0)
+
+#define SIO_ASSERT_EQ_INT(a, b)                                                                  \
+    do {                                                                                         \
+        long long va_ = (long long)(a);                                                          \
+        long long vb_ = (long long)(b);                                                          \
+        if (va_ != vb_) {                                                                        \
+            fprintf(stderr, "Assertion failed: %s (%lld) == %s (%lld) at %s:%d\n",               \
+                    #a, va_, #b, vb_, __FILE__, __LINE__);                                       \
+            exit(1);                                                                             \
+        }                                                                                        \
+    } while (0)
+
+#define SIO_ASSERT_STREQ(a, b)                                                                   \
+    do {                                                                                         \
+        const char *sa_ = (a);                                                                   \
+        const char *sb_ = (b);                                                                   \
+        if (!sa_ || !sb_ || strcmp(sa_, sb_) != 0) {                                             \
+            fprintf(stderr, "Assertion failed: %s ('%s') == %s ('%s') at %s:%d\n",                \
+                    #a, sa_ ? sa_ : "(null)", #b, sb_ ? sb_ : "(null)", __FILE__, __LINE__);     \
+            exit(1);                                                                             \
+        }                                                                                        \
+    } while (0)
+
+typedef struct {
+    sio_output_t *items;
+    size_t count;
+    size_t cap;
+} test_sink_log_t;
+
+static void test_sink_cb(const sio_output_t *out, void *user_data) {
+    test_sink_log_t *log = (test_sink_log_t *)user_data;
+    if (log->count == log->cap) {
+        const size_t ncap = log->cap == 0 ? 8 : log->cap * 2;
+        sio_output_t *arr = (sio_output_t *)realloc(log->items, ncap * sizeof(sio_output_t));
+        SIO_ASSERT(arr != NULL);
+        log->items = arr;
+        log->cap = ncap;
+    }
+    SIO_ASSERT(sio_output_copy(&log->items[log->count++], out) == SIO_OK);
+}
+
+static void test_sink_free(test_sink_log_t *log) {
+    for (size_t i = 0; i < log->count; ++i) {
+        sio_output_free(&log->items[i]);
+    }
+    free(log->items);
+    memset(log, 0, sizeof(*log));
+}
+
+/* 1. Snapshot immutability */
+static void test_snapshot_immutability(void) {
+    sio_kv_map_t init;
+    sio_kv_map_init(&init);
+    sio_kv_map_set_bool(&init, "switch.on", false);
+    sio_kv_map_set_bool(&init, "light.desired_on", false);
+    sio_kv_map_set_bool(&init, "light.actual_on", false);
+    sio_kv_map_set_int(&init, "diagnostics.boot_count", 7);
+
+    sio_error_t err = {0};
+    sio_world_config_t *cfg = sio_examples_smart_light_config(&err);
+    SIO_ASSERT(cfg != NULL);
+    sio_engine_t *engine = sio_engine_create_from_state(&init, cfg, &err);
+    SIO_ASSERT(engine != NULL);
+    sio_world_config_destroy(cfg);
+    sio_kv_map_free(&init);
+
+    const sio_snapshot_t *s0 = sio_engine_snapshot(engine);
+    SIO_ASSERT_EQ_INT(sio_snapshot_version(s0), 0);
+    SIO_ASSERT(!sio_snapshot_get_bool(s0, "switch.on", true));
+    SIO_ASSERT(!sio_snapshot_get_bool(s0, "light.desired_on", true));
+
+    sio_input_t in;
+    sio_input_init(&in, "user.switch.toggle", NULL, NULL);
+    sio_evolution_result_t r1;
+    SIO_ASSERT(sio_engine_evolve(engine, &in, &r1) == SIO_OK);
+    SIO_ASSERT(r1.committed);
+
+    const sio_snapshot_t *s1 = sio_engine_snapshot(engine);
+    SIO_ASSERT_EQ_INT(sio_snapshot_version(s1), 1);
+    SIO_ASSERT(sio_snapshot_get_bool(s1, "switch.on", false));
+    SIO_ASSERT(sio_snapshot_get_bool(s1, "light.desired_on", false));
+
+    /* Captured s0 must remain completely untouched. */
+    SIO_ASSERT_EQ_INT(sio_snapshot_version(s0), 0);
+    SIO_ASSERT(!sio_snapshot_get_bool(s0, "switch.on", true));
+    SIO_ASSERT(!sio_snapshot_get_bool(s0, "light.desired_on", true));
+
+    /* Unchanged shard "diagnostics" shares pointer; modified shards are copied on write. */
+    SIO_ASSERT(sio_snapshot_shares_shard(s1, s0, "diagnostics"));
+    SIO_ASSERT(!sio_snapshot_shares_shard(s1, s0, "switch"));
+    SIO_ASSERT(!sio_snapshot_shares_shard(s1, s0, "light"));
+
+    sio_evolution_result_free(&r1);
+    sio_input_free(&in);
+    sio_snapshot_release(s0);
+    sio_snapshot_release(s1);
+    sio_engine_destroy(engine);
+}
+
+/* 2. State evolution */
+static void test_state_evolution(void) {
+    sio_error_t err = {0};
+    sio_engine_t *engine = sio_examples_smart_light_world(&err);
+    SIO_ASSERT(engine != NULL);
+
+    const sio_snapshot_t *s0 = sio_engine_snapshot(engine);
+    SIO_ASSERT(!sio_snapshot_get_bool(s0, "switch.on", true));
+    SIO_ASSERT(!sio_snapshot_get_bool(s0, "light.desired_on", true));
+    SIO_ASSERT(!sio_snapshot_get_bool(s0, "light.actual_on", true));
+    sio_snapshot_release(s0);
+
+    sio_input_t toggle, ok;
+    sio_input_init(&toggle, "user.switch.toggle", NULL, NULL);
+    sio_input_init(&ok, "device.feedback.success", NULL, NULL);
+
+    sio_evolution_result_t r1;
+    SIO_ASSERT(sio_engine_evolve(engine, &toggle, &r1) == SIO_OK);
+    SIO_ASSERT(r1.committed);
+    SIO_ASSERT_EQ_INT(sio_snapshot_version(r1.snapshot), 1);
+    SIO_ASSERT(sio_snapshot_get_bool(r1.snapshot, "switch.on", false));
+    SIO_ASSERT(sio_snapshot_get_bool(r1.snapshot, "light.desired_on", false));
+    SIO_ASSERT(!sio_snapshot_get_bool(r1.snapshot, "light.actual_on", true));
+    sio_evolution_result_free(&r1);
+
+    sio_evolution_result_t r2;
+    SIO_ASSERT(sio_engine_evolve(engine, &ok, &r2) == SIO_OK);
+    SIO_ASSERT(r2.committed);
+    SIO_ASSERT_EQ_INT(sio_snapshot_version(r2.snapshot), 2);
+    SIO_ASSERT(sio_snapshot_get_bool(r2.snapshot, "light.actual_on", false));
+    sio_evolution_result_free(&r2);
+
+    sio_evolution_result_t r3;
+    SIO_ASSERT(sio_engine_evolve(engine, &toggle, &r3) == SIO_OK);
+    SIO_ASSERT(r3.committed);
+    SIO_ASSERT(!sio_snapshot_get_bool(r3.snapshot, "switch.on", true));
+    SIO_ASSERT(!sio_snapshot_get_bool(r3.snapshot, "light.desired_on", true));
+    SIO_ASSERT(sio_snapshot_get_bool(r3.snapshot, "light.actual_on", false));
+    sio_evolution_result_free(&r3);
+
+    sio_evolution_result_t r4;
+    SIO_ASSERT(sio_engine_evolve(engine, &ok, &r4) == SIO_OK);
+    SIO_ASSERT(r4.committed);
+    SIO_ASSERT(!sio_snapshot_get_bool(r4.snapshot, "light.actual_on", true));
+    sio_evolution_result_free(&r4);
+
+    sio_input_free(&toggle);
+    sio_input_free(&ok);
+    sio_engine_destroy(engine);
+}
+
+/* 3. Dependency propagation (Diamond DAG + incremental skip) */
+static void rule_set_a(const sio_snapshot_view_t *v, const sio_input_t *in, sio_proposal_t *p, void *ud) {
+    (void)v;
+    (void)ud;
+    sio_proposal_set_int(p, "a", sio_input_param_int(in, "value", 0));
+}
+
+static void rule_derive_b(const sio_snapshot_view_t *v, sio_proposal_t *p, void *ud) {
+    (void)ud;
+    sio_proposal_set_bool(p, "b", sio_view_get_int(v, "a", 0) > 0);
+}
+
+static void rule_derive_c(const sio_snapshot_view_t *v, sio_proposal_t *p, void *ud) {
+    (void)ud;
+    sio_proposal_set_int(p, "c", sio_view_get_int(v, "a", 0) * 2);
+}
+
+static void rule_derive_d(const sio_snapshot_view_t *v, sio_proposal_t *p, void *ud) {
+    int *cnt = (int *)ud;
+    (*cnt)++;
+    const int64_t score = (sio_view_get_bool(v, "b", false) ? 100 : 0) + sio_view_get_int(v, "c", 0);
+    sio_proposal_set_int(p, "d", score);
+}
+
+static void rule_derive_e(const sio_snapshot_view_t *v, sio_proposal_t *p, void *ud) {
+    int *cnt = (int *)ud;
+    (*cnt)++;
+    sio_proposal_set_string(p, "e", sio_view_get_bool(v, "b", false) ? "positive" : "non_positive");
+}
+
+static void test_dependency_propagation(void) {
+    int d_eval_count = 0;
+    int e_eval_count = 0;
+
+    sio_error_t err = {0};
+    sio_world_config_t *cfg = sio_world_config_create();
+    const char *trig_a[] = {"set.a"};
+    const char *wa[] = {"a"};
+    const char *wb[] = {"b"};
+    const char *wc[] = {"c"};
+    const char *wd[] = {"d"};
+    const char *we[] = {"e"};
+    const char *dbc[] = {"b", "c"};
+
+    SIO_ASSERT(sio_world_config_add_input_rule(cfg, &(sio_input_rule_desc_t){
+        .id = "set_a", .trigger_inputs = trig_a, .trigger_count = 1, .writes = wa, .write_count = 1,
+        .enabled = true, .evaluate = rule_set_a}, &err) == SIO_OK);
+    SIO_ASSERT(sio_world_config_add_dependent_rule(cfg, &(sio_dependent_rule_desc_t){
+        .id = "derive_b", .depends_on = wa, .depends_count = 1, .writes = wb, .write_count = 1,
+        .enabled = true, .evaluate = rule_derive_b}, &err) == SIO_OK);
+    SIO_ASSERT(sio_world_config_add_dependent_rule(cfg, &(sio_dependent_rule_desc_t){
+        .id = "derive_c", .depends_on = wa, .depends_count = 1, .writes = wc, .write_count = 1,
+        .enabled = true, .evaluate = rule_derive_c}, &err) == SIO_OK);
+    SIO_ASSERT(sio_world_config_add_dependent_rule(cfg, &(sio_dependent_rule_desc_t){
+        .id = "derive_d", .depends_on = dbc, .depends_count = 2, .writes = wd, .write_count = 1,
+        .enabled = true, .evaluate = rule_derive_d, .user_data = &d_eval_count}, &err) == SIO_OK);
+    SIO_ASSERT(sio_world_config_add_dependent_rule(cfg, &(sio_dependent_rule_desc_t){
+        .id = "derive_e_only_b", .depends_on = wb, .depends_count = 1, .writes = we, .write_count = 1,
+        .enabled = true, .evaluate = rule_derive_e, .user_data = &e_eval_count}, &err) == SIO_OK);
+
+    sio_kv_map_t init;
+    sio_kv_map_init(&init);
+    sio_kv_map_set_int(&init, "a", 0);
+    sio_kv_map_set_bool(&init, "b", false);
+    sio_kv_map_set_int(&init, "c", 0);
+    sio_kv_map_set_int(&init, "d", 0);
+    sio_kv_map_set_string(&init, "e", "non_positive");
+
+    sio_engine_t *engine = sio_engine_create_from_state(&init, cfg, &err);
+    SIO_ASSERT(engine != NULL);
+    sio_kv_map_free(&init);
+    sio_world_config_destroy(cfg);
+
+    sio_kv_map_t p1;
+    sio_kv_map_init(&p1);
+    sio_kv_map_set_int(&p1, "value", 5);
+    sio_input_t in1;
+    sio_input_init(&in1, "set.a", &p1, NULL);
+    sio_kv_map_free(&p1);
+
+    sio_evolution_result_t r1;
+    SIO_ASSERT(sio_engine_evolve(engine, &in1, &r1) == SIO_OK);
+    SIO_ASSERT(r1.committed);
+    SIO_ASSERT(sio_snapshot_get_bool(r1.snapshot, "b", false));
+    SIO_ASSERT_EQ_INT(sio_snapshot_get_int(r1.snapshot, "c", 0), 10);
+    SIO_ASSERT_EQ_INT(sio_snapshot_get_int(r1.snapshot, "d", 0), 110);
+    SIO_ASSERT_STREQ(sio_snapshot_get_string(r1.snapshot, "e", ""), "positive");
+    SIO_ASSERT_EQ_INT(d_eval_count, 1);
+    SIO_ASSERT_EQ_INT(e_eval_count, 1);
+    sio_evolution_result_free(&r1);
+    sio_input_free(&in1);
+
+    /* a = 7 -> b stays true (unchanged), so derive_e_only_b must be skipped incrementally! */
+    sio_kv_map_t p2;
+    sio_kv_map_init(&p2);
+    sio_kv_map_set_int(&p2, "value", 7);
+    sio_input_t in2;
+    sio_input_init(&in2, "set.a", &p2, NULL);
+    sio_kv_map_free(&p2);
+
+    sio_evolution_result_t r2;
+    SIO_ASSERT(sio_engine_evolve(engine, &in2, &r2) == SIO_OK);
+    SIO_ASSERT(r2.committed);
+    SIO_ASSERT_EQ_INT(sio_snapshot_get_int(r2.snapshot, "c", 0), 14);
+    SIO_ASSERT_EQ_INT(sio_snapshot_get_int(r2.snapshot, "d", 0), 114);
+    SIO_ASSERT_EQ_INT(d_eval_count, 2);
+    SIO_ASSERT_EQ_INT(e_eval_count, 1);
+    sio_evolution_result_free(&r2);
+    sio_input_free(&in2);
+
+    sio_engine_destroy(engine);
+}
+
+/* 4. Cycle rejection */
+static void noop_dep(const sio_snapshot_view_t *v, sio_proposal_t *p, void *ud) {
+    (void)v;
+    (void)p;
+    (void)ud;
+}
+
+static void test_cycle_rejection(void) {
+    sio_kv_map_t init;
+    sio_kv_map_init(&init);
+    sio_kv_map_set_int(&init, "a", 0);
+    sio_kv_map_set_int(&init, "b", 0);
+    sio_kv_map_set_int(&init, "c", 0);
+
+    sio_error_t err = {0};
+    sio_engine_t *engine = sio_engine_create_from_state(&init, NULL, &err);
+    SIO_ASSERT(engine != NULL);
+    sio_kv_map_free(&init);
+
+    const char *ka[] = {"a"};
+    const char *kb[] = {"b"};
+    const char *kc[] = {"c"};
+
+    /* Self-cycle */
+    SIO_ASSERT_EQ_INT(sio_engine_add_dependent_rule(engine, &(sio_dependent_rule_desc_t){
+        .id = "self_cycle", .depends_on = ka, .depends_count = 1, .writes = ka, .write_count = 1,
+        .enabled = true, .evaluate = noop_dep}, &err), SIO_ERR_CYCLE_DETECTED);
+
+    /* Two-node cycle: a -> b -> a */
+    SIO_ASSERT(sio_engine_add_dependent_rule(engine, &(sio_dependent_rule_desc_t){
+        .id = "r_ab", .depends_on = ka, .depends_count = 1, .writes = kb, .write_count = 1,
+        .enabled = true, .evaluate = noop_dep}, &err) == SIO_OK);
+    SIO_ASSERT_EQ_INT(sio_engine_add_dependent_rule(engine, &(sio_dependent_rule_desc_t){
+        .id = "r_ba", .depends_on = kb, .depends_count = 1, .writes = ka, .write_count = 1,
+        .enabled = true, .evaluate = noop_dep}, &err), SIO_ERR_CYCLE_DETECTED);
+
+    /* Three-node cycle: a -> b -> c -> a */
+    SIO_ASSERT(sio_engine_add_dependent_rule(engine, &(sio_dependent_rule_desc_t){
+        .id = "r_bc", .depends_on = kb, .depends_count = 1, .writes = kc, .write_count = 1,
+        .enabled = true, .evaluate = noop_dep}, &err) == SIO_OK);
+    SIO_ASSERT_EQ_INT(sio_engine_add_dependent_rule(engine, &(sio_dependent_rule_desc_t){
+        .id = "r_ca", .depends_on = kc, .depends_count = 1, .writes = ka, .write_count = 1,
+        .enabled = true, .evaluate = noop_dep}, &err), SIO_ERR_CYCLE_DETECTED);
+
+    SIO_ASSERT_EQ_INT(sio_engine_dependent_rule_count(engine), 2);
+    sio_engine_destroy(engine);
+}
+
+/* 5. Atomic commit */
+static void rule_set_brightness(const sio_snapshot_view_t *v, const sio_input_t *in, sio_proposal_t *p, void *ud) {
+    (void)v;
+    (void)ud;
+    sio_proposal_set_int(p, "light.brightness", sio_input_param_int(in, "level", 50));
+    sio_proposal_emit(p, "device.command.set_brightness", NULL);
+}
+
+static bool inv_brightness_bounds(const sio_snapshot_view_t *v, char *ebuf, size_t ecap, void *ud) {
+    (void)ud;
+    if (!sio_view_contains(v, "light.brightness")) {
+        return true;
+    }
+    const int64_t b = sio_view_get_int(v, "light.brightness", 0);
+    if (b < 0 || b > 100) {
+        snprintf(ebuf, ecap, "brightness out of range");
+        return false;
+    }
+    return true;
+}
+
+static void rule_reject_if_forced(const sio_snapshot_view_t *v, const sio_input_t *in, sio_proposal_t *p, void *ud) {
+    (void)v;
+    (void)ud;
+    if (sio_input_param_bool(in, "force_fail", false)) {
+        sio_proposal_emit(p, "should.never.be.published", NULL);
+        sio_proposal_fail(p, "interlock active");
+    }
+}
+
+static void rule_bump_a(const sio_snapshot_view_t *v, const sio_input_t *in, sio_proposal_t *p, void *ud) {
+    (void)v;
+    (void)in;
+    (void)ud;
+    sio_proposal_set_int(p, "a", 1);
+}
+
+static void rule_sneaky_writer(const sio_snapshot_view_t *v, sio_proposal_t *p, void *ud) {
+    (void)v;
+    (void)ud;
+    sio_proposal_set_int(p, "secret", 99);
+    sio_proposal_emit(p, "sneaky.output", NULL);
+}
+
+static void test_atomic_commit(void) {
+    sio_error_t err = {0};
+    sio_engine_t *engine = sio_examples_smart_light_world(&err);
+    SIO_ASSERT(engine != NULL);
+
+    test_sink_log_t sink_log = {0};
+    sio_engine_add_output_sink(engine, test_sink_cb, &sink_log);
+
+    const char *trig_b[] = {"light.brightness.set"};
+    const char *wb[] = {"light.brightness"};
+    SIO_ASSERT(sio_engine_add_input_rule(engine, &(sio_input_rule_desc_t){
+        .id = "set_brightness", .trigger_inputs = trig_b, .trigger_count = 1, .writes = wb, .write_count = 1,
+        .enabled = true, .evaluate = rule_set_brightness}, &err) == SIO_OK);
+    SIO_ASSERT(sio_engine_add_invariant(engine, &(sio_invariant_desc_t){
+        .id = "brightness_bounds", .check = inv_brightness_bounds}, &err) == SIO_OK);
+
+    const char *trig_tog[] = {"user.switch.toggle"};
+    SIO_ASSERT(sio_engine_add_input_rule(engine, &(sio_input_rule_desc_t){
+        .id = "reject_if_locked", .trigger_inputs = trig_tog, .trigger_count = 1,
+        .enabled = true, .evaluate = rule_reject_if_forced}, &err) == SIO_OK);
+
+    const sio_snapshot_t *before = sio_engine_snapshot(engine);
+
+    /* Case 1: explicit fail() aborts atomically */
+    sio_kv_map_t fp;
+    sio_kv_map_init(&fp);
+    sio_kv_map_set_bool(&fp, "force_fail", true);
+    sio_input_t in_fail;
+    sio_input_init(&in_fail, "user.switch.toggle", &fp, NULL);
+    sio_kv_map_free(&fp);
+
+    sio_evolution_result_t r_fail1;
+    SIO_ASSERT(sio_engine_evolve(engine, &in_fail, &r_fail1) == SIO_ERR_RULE_FAILED);
+    SIO_ASSERT(!r_fail1.committed);
+    SIO_ASSERT_EQ_INT(r_fail1.output_count, 0);
+    SIO_ASSERT_EQ_INT(sink_log.count, 0);
+    const sio_snapshot_t *after1 = sio_engine_snapshot(engine);
+    SIO_ASSERT(sio_snapshot_equals(after1, before));
+    sio_snapshot_release(after1);
+    sio_evolution_result_free(&r_fail1);
+    sio_input_free(&in_fail);
+
+    /* Case 2: invariant violation rolls back write & output */
+    sio_kv_map_t bp_bad;
+    sio_kv_map_init(&bp_bad);
+    sio_kv_map_set_int(&bp_bad, "level", 150);
+    sio_input_t in_bad;
+    sio_input_init(&in_bad, "light.brightness.set", &bp_bad, NULL);
+    sio_kv_map_free(&bp_bad);
+
+    sio_evolution_result_t r_fail2;
+    SIO_ASSERT(sio_engine_evolve(engine, &in_bad, &r_fail2) == SIO_ERR_INVARIANT_FAILED);
+    SIO_ASSERT(!r_fail2.committed);
+    SIO_ASSERT_EQ_INT(r_fail2.output_count, 0);
+    SIO_ASSERT_EQ_INT(sink_log.count, 0);
+    const sio_snapshot_t *after2 = sio_engine_snapshot(engine);
+    SIO_ASSERT(sio_snapshot_equals(after2, before));
+    sio_snapshot_release(after2);
+    sio_evolution_result_free(&r_fail2);
+    sio_input_free(&in_bad);
+
+    /* Case 3: valid evolution commits after failures */
+    sio_kv_map_t bp_ok;
+    sio_kv_map_init(&bp_ok);
+    sio_kv_map_set_int(&bp_ok, "level", 80);
+    sio_input_t in_ok;
+    sio_input_init(&in_ok, "light.brightness.set", &bp_ok, NULL);
+    sio_kv_map_free(&bp_ok);
+
+    sio_evolution_result_t r_ok;
+    SIO_ASSERT(sio_engine_evolve(engine, &in_ok, &r_ok) == SIO_OK);
+    SIO_ASSERT(r_ok.committed);
+    SIO_ASSERT_EQ_INT(sio_snapshot_version(r_ok.snapshot), 1);
+    SIO_ASSERT_EQ_INT(sio_snapshot_get_int(r_ok.snapshot, "light.brightness", 0), 80);
+    SIO_ASSERT_EQ_INT(sink_log.count, 1);
+    sio_evolution_result_free(&r_ok);
+    sio_input_free(&in_ok);
+
+    sio_snapshot_release(before);
+    test_sink_free(&sink_log);
+    sio_engine_destroy(engine);
+
+    /* Case 4: DependentRule attempting undeclared write fails atomically */
+    sio_kv_map_t init2;
+    sio_kv_map_init(&init2);
+    sio_kv_map_set_int(&init2, "a", 0);
+    sio_kv_map_set_int(&init2, "secret", 0);
+    sio_engine_t *eng2 = sio_engine_create_from_state(&init2, NULL, &err);
+    sio_kv_map_free(&init2);
+
+    const char *trig_bump[] = {"bump"};
+    const char *ka[] = {"a"};
+    SIO_ASSERT(sio_engine_add_input_rule(eng2, &(sio_input_rule_desc_t){
+        .id = "bump_a", .trigger_inputs = trig_bump, .trigger_count = 1, .writes = ka, .write_count = 1,
+        .enabled = true, .evaluate = rule_bump_a}, &err) == SIO_OK);
+    SIO_ASSERT(sio_engine_add_dependent_rule(eng2, &(sio_dependent_rule_desc_t){
+        .id = "sneaky_writer", .depends_on = ka, .depends_count = 1, .writes = NULL, .write_count = 0,
+        .enabled = true, .evaluate = rule_sneaky_writer}, &err) == SIO_OK);
+
+    sio_input_t in_bump;
+    sio_input_init(&in_bump, "bump", NULL, NULL);
+    sio_evolution_result_t r_sneaky;
+    SIO_ASSERT(sio_engine_evolve(eng2, &in_bump, &r_sneaky) == SIO_ERR_UNDECLARED_WRITE);
+    SIO_ASSERT(!r_sneaky.committed);
+    SIO_ASSERT_EQ_INT(r_sneaky.output_count, 0);
+    const sio_snapshot_t *s_eng2 = sio_engine_snapshot(eng2);
+    SIO_ASSERT_EQ_INT(sio_snapshot_version(s_eng2), 0);
+    SIO_ASSERT_EQ_INT(sio_snapshot_get_int(s_eng2, "a", -1), 0);
+    SIO_ASSERT_EQ_INT(sio_snapshot_get_int(s_eng2, "secret", -1), 0);
+
+    sio_snapshot_release(s_eng2);
+    sio_evolution_result_free(&r_sneaky);
+    sio_input_free(&in_bump);
+    sio_engine_destroy(eng2);
+}
+
+/* 6. Conflict detection */
+static void rule_scene_bright(const sio_snapshot_view_t *v, const sio_input_t *in, sio_proposal_t *p, void *ud) {
+    (void)v; (void)in; (void)ud;
+    sio_proposal_set_bool(p, "light.desired_on", true);
+    sio_proposal_emit(p, "device.command.turn_on", NULL);
+}
+
+static void rule_scene_dark(const sio_snapshot_view_t *v, const sio_input_t *in, sio_proposal_t *p, void *ud) {
+    (void)v; (void)in; (void)ud;
+    sio_proposal_set_bool(p, "light.desired_on", false);
+}
+
+static void rule_write_x_42(const sio_snapshot_view_t *v, const sio_input_t *in, sio_proposal_t *p, void *ud) {
+    (void)v; (void)in; (void)ud;
+    sio_proposal_set_int(p, "x", 42);
+}
+
+static void rule_override_input(const sio_snapshot_view_t *v, const sio_input_t *in, sio_proposal_t *p, void *ud) {
+    (void)v; (void)in; (void)ud;
+    sio_proposal_set_bool(p, "switch.on", true);
+    sio_proposal_set_bool(p, "light.desired_on", false);
+}
+
+static void rule_sync_desired_simple(const sio_snapshot_view_t *v, sio_proposal_t *p, void *ud) {
+    (void)ud;
+    sio_proposal_set_bool(p, "light.desired_on", sio_view_get_bool(v, "switch.on", false));
+}
+
+static void rule_flag_false(const sio_snapshot_view_t *v, const sio_input_t *in, sio_proposal_t *p, void *ud) {
+    (void)v; (void)in; (void)ud;
+    sio_proposal_set_bool(p, "flag", false);
+}
+
+static void rule_flag_erase(const sio_snapshot_view_t *v, const sio_input_t *in, sio_proposal_t *p, void *ud) {
+    (void)v; (void)in; (void)ud;
+    sio_proposal_erase(p, "flag");
+}
+
+static void test_conflict_detection(void) {
+    sio_error_t err = {0};
+    sio_kv_map_t init;
+    sio_kv_map_init(&init);
+    sio_kv_map_set_bool(&init, "switch.on", false);
+    sio_kv_map_set_bool(&init, "light.desired_on", false);
+    sio_engine_t *engine = sio_engine_create_from_state(&init, NULL, &err);
+    sio_kv_map_free(&init);
+
+    test_sink_log_t sink_log = {0};
+    sio_engine_add_output_sink(engine, test_sink_cb, &sink_log);
+
+    const char *trig_scene[] = {"scene.activate"};
+    const char *w_des[] = {"light.desired_on"};
+    SIO_ASSERT(sio_engine_add_input_rule(engine, &(sio_input_rule_desc_t){
+        .id = "scene_bright", .trigger_inputs = trig_scene, .trigger_count = 1, .writes = w_des, .write_count = 1,
+        .enabled = true, .evaluate = rule_scene_bright}, &err) == SIO_OK);
+    SIO_ASSERT(sio_engine_add_input_rule(engine, &(sio_input_rule_desc_t){
+        .id = "scene_dark", .trigger_inputs = trig_scene, .trigger_count = 1, .writes = w_des, .write_count = 1,
+        .enabled = true, .evaluate = rule_scene_dark}, &err) == SIO_OK);
+
+    const sio_snapshot_t *s0 = sio_engine_snapshot(engine);
+    sio_input_t in_scene;
+    sio_input_init(&in_scene, "scene.activate", NULL, NULL);
+    sio_evolution_result_t r_conf;
+    SIO_ASSERT(sio_engine_evolve(engine, &in_scene, &r_conf) == SIO_ERR_CONFLICT);
+    SIO_ASSERT(!r_conf.committed);
+    SIO_ASSERT_EQ_INT(r_conf.conflict_count, 1);
+    SIO_ASSERT_STREQ(r_conf.conflicts[0].key, "light.desired_on");
+    SIO_ASSERT_EQ_INT(r_conf.output_count, 0);
+    SIO_ASSERT_EQ_INT(sink_log.count, 0);
+    const sio_snapshot_t *s_cur = sio_engine_snapshot(engine);
+    SIO_ASSERT(sio_snapshot_equals(s_cur, s0));
+    sio_snapshot_release(s_cur);
+    sio_snapshot_release(s0);
+    sio_evolution_result_free(&r_conf);
+    sio_input_free(&in_scene);
+    test_sink_free(&sink_log);
+    sio_engine_destroy(engine);
+
+    /* ValueMismatch vs SingleWriter on identical values */
+    sio_kv_map_t init2;
+    sio_kv_map_init(&init2);
+    sio_kv_map_set_int(&init2, "x", 0);
+    sio_engine_t *eng2 = sio_engine_create_from_state(&init2, NULL, &err);
+    sio_kv_map_free(&init2);
+
+    const char *trig_go[] = {"go"};
+    const char *wx[] = {"x"};
+    SIO_ASSERT(sio_engine_add_input_rule(eng2, &(sio_input_rule_desc_t){
+        .id = "w1", .trigger_inputs = trig_go, .trigger_count = 1, .writes = wx, .write_count = 1,
+        .enabled = true, .evaluate = rule_write_x_42}, &err) == SIO_OK);
+    SIO_ASSERT(sio_engine_add_input_rule(eng2, &(sio_input_rule_desc_t){
+        .id = "w2", .trigger_inputs = trig_go, .trigger_count = 1, .writes = wx, .write_count = 1,
+        .enabled = true, .evaluate = rule_write_x_42}, &err) == SIO_OK);
+
+    sio_input_t in_go;
+    sio_input_init(&in_go, "go", NULL, NULL);
+    sio_evolution_result_t r_vm;
+    SIO_ASSERT(sio_engine_evolve(eng2, &in_go, &r_vm) == SIO_OK);
+    SIO_ASSERT(r_vm.committed);
+    sio_evolution_result_free(&r_vm);
+
+    sio_engine_set_conflict_policy(eng2, SIO_CONFLICT_SINGLE_WRITER);
+    sio_evolution_result_t r_sw;
+    SIO_ASSERT(sio_engine_evolve(eng2, &in_go, &r_sw) == SIO_ERR_CONFLICT);
+    SIO_ASSERT(!r_sw.committed);
+    SIO_ASSERT_EQ_INT(r_sw.conflict_count, 1);
+    sio_evolution_result_free(&r_sw);
+    sio_input_free(&in_go);
+    sio_engine_destroy(eng2);
+
+    /* Cross-stage conflict: InputRule vs DependentRule */
+    sio_kv_map_t init3;
+    sio_kv_map_init(&init3);
+    sio_kv_map_set_bool(&init3, "switch.on", false);
+    sio_kv_map_set_bool(&init3, "light.desired_on", false);
+    sio_engine_t *eng3 = sio_engine_create_from_state(&init3, NULL, &err);
+    sio_kv_map_free(&init3);
+
+    const char *trig_f[] = {"force"};
+    const char *w_both[] = {"switch.on", "light.desired_on"};
+    const char *d_sw[] = {"switch.on"};
+    SIO_ASSERT(sio_engine_add_input_rule(eng3, &(sio_input_rule_desc_t){
+        .id = "override_input", .trigger_inputs = trig_f, .trigger_count = 1, .writes = w_both, .write_count = 2,
+        .enabled = true, .evaluate = rule_override_input}, &err) == SIO_OK);
+    SIO_ASSERT(sio_engine_add_dependent_rule(eng3, &(sio_dependent_rule_desc_t){
+        .id = "sync_desired", .depends_on = d_sw, .depends_count = 1, .writes = w_des, .write_count = 1,
+        .enabled = true, .evaluate = rule_sync_desired_simple}, &err) == SIO_OK);
+
+    sio_input_t in_force;
+    sio_input_init(&in_force, "force", NULL, NULL);
+    sio_evolution_result_t r_cross;
+    SIO_ASSERT(sio_engine_evolve(eng3, &in_force, &r_cross) == SIO_ERR_CONFLICT);
+    SIO_ASSERT(!r_cross.committed);
+    SIO_ASSERT_EQ_INT(r_cross.conflict_count, 1);
+    SIO_ASSERT_STREQ(r_cross.conflicts[0].key, "light.desired_on");
+    sio_evolution_result_free(&r_cross);
+    sio_input_free(&in_force);
+    sio_engine_destroy(eng3);
+
+    /* Set vs Erase conflict */
+    sio_kv_map_t init4;
+    sio_kv_map_init(&init4);
+    sio_kv_map_set_bool(&init4, "flag", true);
+    sio_engine_t *eng4 = sio_engine_create_from_state(&init4, NULL, &err);
+    sio_kv_map_free(&init4);
+
+    const char *trig_c[] = {"collide"};
+    const char *w_flag[] = {"flag"};
+    SIO_ASSERT(sio_engine_add_input_rule(eng4, &(sio_input_rule_desc_t){
+        .id = "setter", .trigger_inputs = trig_c, .trigger_count = 1, .writes = w_flag, .write_count = 1,
+        .enabled = true, .evaluate = rule_flag_false}, &err) == SIO_OK);
+    SIO_ASSERT(sio_engine_add_input_rule(eng4, &(sio_input_rule_desc_t){
+        .id = "eraser", .trigger_inputs = trig_c, .trigger_count = 1, .writes = w_flag, .write_count = 1,
+        .enabled = true, .evaluate = rule_flag_erase}, &err) == SIO_OK);
+
+    sio_input_t in_col;
+    sio_input_init(&in_col, "collide", NULL, NULL);
+    sio_evolution_result_t r_erase;
+    SIO_ASSERT(sio_engine_evolve(eng4, &in_col, &r_erase) == SIO_ERR_CONFLICT);
+    SIO_ASSERT(!r_erase.committed);
+    const sio_snapshot_t *s4 = sio_engine_snapshot(eng4);
+    SIO_ASSERT(sio_snapshot_get_bool(s4, "flag", false));
+    sio_snapshot_release(s4);
+    sio_evolution_result_free(&r_erase);
+    sio_input_free(&in_col);
+    sio_engine_destroy(eng4);
+}
+
+/* 7. Dynamic configuration */
+typedef struct {
+    int64_t cap;
+} limiter_ctx_t;
+
+static void *limiter_ctx_clone(void *p) {
+    limiter_ctx_t *dst = (limiter_ctx_t *)malloc(sizeof(limiter_ctx_t));
+    if (dst && p) {
+        *dst = *(const limiter_ctx_t *)p;
+    }
+    return dst;
+}
+
+static void limiter_ctx_free(void *p) {
+    free(p);
+}
+
+static void eval_threshold_limiter(
+    const sio_snapshot_view_t *v,
+    const sio_input_t *in,
+    sio_proposal_t *prop,
+    void *ud) {
+    (void)v;
+    const limiter_ctx_t *ctx = (const limiter_ctx_t *)ud;
+    const int64_t req = sio_input_param_int(in, "level", 50);
+    sio_proposal_set_int(prop, "light.brightness", req > ctx->cap ? ctx->cap : req);
+}
+
+static sio_status_t factory_threshold_limiter(
+    const char *id,
+    const char *params_json,
+    sio_world_config_t *target_cfg,
+    bool enabled,
+    void *factory_user_data,
+    sio_error_t *err) {
+    (void)factory_user_data;
+    int64_t cap = 60;
+    const char *p = params_json ? strstr(params_json, "max_brightness") : NULL;
+    if (p) {
+        const char *colon = strchr(p, ':');
+        if (colon) {
+            cap = strtoll(colon + 1, NULL, 10);
+        }
+    }
+    limiter_ctx_t ctx = {cap};
+    const char *trig[] = {"light.brightness.set"};
+    const char *writes[] = {"light.brightness"};
+    const sio_input_rule_desc_t desc = {
+        .id = id,
+        .trigger_inputs = trig,
+        .trigger_count = 1,
+        .writes = writes,
+        .write_count = 1,
+        .enabled = enabled,
+        .evaluate = eval_threshold_limiter,
+        .user_data = &ctx,
+        .clone_user_data = limiter_ctx_clone,
+        .destroy_user_data = limiter_ctx_free,
+    };
+    return sio_world_config_add_input_rule(target_cfg, &desc, err);
+}
+
+static void test_dynamic_configuration(void) {
+    sio_error_t err = {0};
+    sio_engine_t *engine = sio_examples_smart_light_world(&err);
+    SIO_ASSERT(engine != NULL);
+
+    sio_rule_registry_t *registry = sio_rule_registry_create();
+    SIO_ASSERT(sio_rule_registry_register_input(
+        registry, "threshold_limiter", factory_threshold_limiter, NULL, &err) == SIO_OK);
+
+    const char *dynamic_json =
+        "{"
+        "  \"conflict_policy\": \"value_mismatch\","
+        "  \"default_state\": { \"switch.locked\": false, \"light.brightness\": 50 },"
+        "  \"rules\": ["
+        "    {"
+        "      \"id\": \"toggle_when_unlocked\","
+        "      \"kind\": \"input\","
+        "      \"on_input\": \"user.switch.toggle\","
+        "      \"when\": [{ \"key\": \"switch.locked\", \"op\": \"equals\", \"value\": false }],"
+        "      \"actions\": [{ \"op\": \"toggle\", \"key\": \"switch.on\" }]"
+        "    },"
+        "    {"
+        "      \"id\": \"set_lock\","
+        "      \"kind\": \"input\","
+        "      \"on_input\": \"user.switch.lock\","
+        "      \"actions\": [{ \"op\": \"set\", \"key\": \"switch.locked\", \"from_payload\": \"locked\" }]"
+        "    },"
+        "    {"
+        "      \"id\": \"sync_desired\","
+        "      \"kind\": \"dependent\","
+        "      \"depends_on\": [\"switch.on\"],"
+        "      \"writes\": [\"light.desired_on\"],"
+        "      \"actions\": [{ \"op\": \"set\", \"key\": \"light.desired_on\", \"from_key\": \"switch.on\" }]"
+        "    },"
+        "    {"
+        "      \"id\": \"emit_turn_on\","
+        "      \"kind\": \"dependent\","
+        "      \"depends_on\": [\"light.desired_on\"],"
+        "      \"writes\": [],"
+        "      \"when\": ["
+        "        { \"key\": \"light.desired_on\", \"op\": \"changed\" },"
+        "        { \"key\": \"light.desired_on\", \"op\": \"equals\", \"value\": true }"
+        "      ],"
+        "      \"emit\": [{ \"type\": \"device.command.turn_on\" }]"
+        "    },"
+        "    {"
+        "      \"id\": \"night_brightness_cap\","
+        "      \"kind\": \"input\","
+        "      \"handler\": \"threshold_limiter\","
+        "      \"params\": { \"max_brightness\": 40 }"
+        "    }"
+        "  ],"
+        "  \"invariants\": ["
+        "    { \"id\": \"brightness_0_100\", \"key\": \"light.brightness\", \"op\": \"between\", \"min\": 0, \"max\": 100 }"
+        "  ]"
+        "}";
+
+    SIO_ASSERT(sio_engine_reconfigure_from_json_string(engine, dynamic_json, registry, &err) == SIO_OK);
+
+    const sio_snapshot_t *seeded = sio_engine_snapshot(engine);
+    SIO_ASSERT(!sio_snapshot_get_bool(seeded, "switch.locked", true));
+    SIO_ASSERT_EQ_INT(sio_snapshot_get_int(seeded, "light.brightness", 0), 50);
+    sio_snapshot_release(seeded);
+
+    /* Brightness 95 capped to 40 by dynamic factory rule */
+    sio_kv_map_t bp;
+    sio_kv_map_init(&bp);
+    sio_kv_map_set_int(&bp, "level", 95);
+    sio_input_t in_br;
+    sio_input_init(&in_br, "light.brightness.set", &bp, NULL);
+    sio_kv_map_free(&bp);
+    sio_evolution_result_t r_br;
+    SIO_ASSERT(sio_engine_evolve(engine, &in_br, &r_br) == SIO_OK);
+    SIO_ASSERT_EQ_INT(sio_snapshot_get_int(r_br.snapshot, "light.brightness", 0), 40);
+    sio_evolution_result_free(&r_br);
+    sio_input_free(&in_br);
+
+    /* Lock switch -> toggle does nothing; unlock -> toggle flips and emits turn_on */
+    sio_kv_map_t lp_true, lp_false;
+    sio_kv_map_init(&lp_true);
+    sio_kv_map_set_bool(&lp_true, "locked", true);
+    sio_kv_map_init(&lp_false);
+    sio_kv_map_set_bool(&lp_false, "locked", false);
+
+    sio_input_t in_lock, in_unlock, in_tog;
+    sio_input_init(&in_lock, "user.switch.lock", &lp_true, NULL);
+    sio_input_init(&in_unlock, "user.switch.lock", &lp_false, NULL);
+    sio_input_init(&in_tog, "user.switch.toggle", NULL, NULL);
+    sio_kv_map_free(&lp_true);
+    sio_kv_map_free(&lp_false);
+
+    sio_evolution_result_t res;
+    SIO_ASSERT(sio_engine_evolve(engine, &in_lock, &res) == SIO_OK);
+    sio_evolution_result_free(&res);
+
+    SIO_ASSERT(sio_engine_evolve(engine, &in_tog, &res) == SIO_OK);
+    SIO_ASSERT(!sio_snapshot_get_bool(res.snapshot, "switch.on", true));
+    SIO_ASSERT_EQ_INT(res.output_count, 0);
+    sio_evolution_result_free(&res);
+
+    SIO_ASSERT(sio_engine_evolve(engine, &in_unlock, &res) == SIO_OK);
+    sio_evolution_result_free(&res);
+
+    SIO_ASSERT(sio_engine_evolve(engine, &in_tog, &res) == SIO_OK);
+    SIO_ASSERT(sio_snapshot_get_bool(res.snapshot, "switch.on", false));
+    SIO_ASSERT(sio_snapshot_get_bool(res.snapshot, "light.desired_on", false));
+    SIO_ASSERT_EQ_INT(res.output_count, 1);
+    SIO_ASSERT_STREQ(res.outputs[0].type, "device.command.turn_on");
+    sio_evolution_result_free(&res);
+
+    sio_input_free(&in_lock);
+    sio_input_free(&in_unlock);
+    sio_input_free(&in_tog);
+
+    /* Dynamic config with dependency cycle must fail atomically leaving prior config intact */
+    const char *cyclic_json =
+        "{"
+        "  \"rules\": ["
+        "    { \"id\": \"c1\", \"kind\": \"dependent\", \"depends_on\": [\"x\"], \"writes\": [\"y\"], \"actions\": [] },"
+        "    { \"id\": \"c2\", \"kind\": \"dependent\", \"depends_on\": [\"y\"], \"writes\": [\"x\"], \"actions\": [] }"
+        "  ]"
+        "}";
+    SIO_ASSERT_EQ_INT(
+        sio_engine_reconfigure_from_json_string(engine, cyclic_json, registry, &err), SIO_ERR_CYCLE_DETECTED);
+    SIO_ASSERT_EQ_INT(sio_engine_input_rule_count(engine), 3);
+
+    sio_rule_registry_destroy(registry);
+    sio_engine_destroy(engine);
+}
+
+/* 8. Snapshot serialization */
+static void test_snapshot_serialization(void) {
+    sio_kv_map_t state;
+    sio_kv_map_init(&state);
+    sio_kv_map_set_bool(&state, "switch.on", true);
+    sio_kv_map_set_bool(&state, "light.desired_on", true);
+    sio_kv_map_set_bool(&state, "light.actual_on", false);
+    sio_kv_map_set_int(&state, "light.level", 75);
+    sio_kv_map_set_double(&state, "light.temp_k", 3200.5);
+    sio_kv_map_set_string(&state, "light.label", "living_room");
+    const sio_value_t nval = sio_value_null();
+    sio_kv_map_set(&state, "light.note", &nval);
+
+    sio_error_t err = {0};
+    const sio_snapshot_t *orig = NULL;
+    SIO_ASSERT(sio_snapshot_create(&state, 42, &orig, &err) == SIO_OK);
+    sio_kv_map_free(&state);
+
+    char *json_str = sio_snapshot_to_json_string(orig, true, &err);
+    SIO_ASSERT(json_str != NULL);
+
+    const sio_snapshot_t *restored = NULL;
+    SIO_ASSERT(sio_snapshot_from_json_string(json_str, &restored, &err) == SIO_OK);
+    sio_free_string(json_str);
+
+    SIO_ASSERT(sio_snapshot_equals(orig, restored));
+    SIO_ASSERT_EQ_INT(sio_snapshot_version(orig), sio_snapshot_version(restored));
+
+    char d1[33], d2[33], sd1[33], sd2[33];
+    sio_snapshot_canonical_digest(orig, d1);
+    sio_snapshot_canonical_digest(restored, d2);
+    sio_snapshot_state_digest(orig, sd1);
+    sio_snapshot_state_digest(restored, sd2);
+    SIO_ASSERT_STREQ(d1, d2);
+    SIO_ASSERT_STREQ(sd1, sd2);
+
+    sio_snapshot_release(orig);
+    sio_snapshot_release(restored);
+
+    const sio_snapshot_t *bad = NULL;
+    SIO_ASSERT_EQ_INT(sio_snapshot_from_json_string("{bad json", &bad, &err), SIO_ERR_JSON_PARSE);
+    SIO_ASSERT_EQ_INT(
+        sio_snapshot_from_json_string("{\"version\": 1, \"state\": {\"arr\": [1, 2]}}", &bad, &err),
+        SIO_ERR_JSON_PARSE);
+}
+
+/* 9. Deterministic replay */
+static void test_deterministic_replay(void) {
+    sio_error_t err = {0};
+    sio_engine_t *live = sio_examples_smart_light_world(&err);
+    SIO_ASSERT(live != NULL);
+    const sio_snapshot_t *s0 = sio_engine_snapshot(live);
+
+    test_sink_log_t live_outputs = {0};
+    sio_engine_add_output_sink(live, test_sink_cb, &live_outputs);
+
+    sio_replay_tape_t tape;
+    sio_replay_tape_init(&tape, s0);
+
+    sio_kv_map_t fp;
+    sio_kv_map_init(&fp);
+    sio_kv_map_set_string(&fp, "reason", "rf_interference");
+
+    sio_input_t seq[5];
+    sio_input_init(&seq[0], "user.switch.toggle", NULL, NULL);
+    sio_input_init(&seq[1], "device.feedback.failure", &fp, NULL);
+    sio_input_init(&seq[2], "device.feedback.success", NULL, NULL);
+    sio_input_init(&seq[3], "user.switch.toggle", NULL, NULL);
+    sio_input_init(&seq[4], "device.feedback.success", NULL, NULL);
+    sio_kv_map_free(&fp);
+
+    for (size_t i = 0; i < 5; ++i) {
+        sio_replay_tape_add_input(&tape, &seq[i]);
+        sio_evolution_result_t step;
+        SIO_ASSERT(sio_engine_evolve(live, &seq[i], &step) == SIO_OK);
+        SIO_ASSERT(step.committed);
+        sio_evolution_result_free(&step);
+        sio_input_free(&seq[i]);
+    }
+
+    char *tape_json = sio_replay_tape_to_json_string(&tape, false, &err);
+    SIO_ASSERT(tape_json != NULL);
+    sio_replay_tape_t restored_tape = {0};
+    SIO_ASSERT(sio_replay_tape_from_json_string(tape_json, &restored_tape, &err) == SIO_OK);
+    sio_free_string(tape_json);
+
+    sio_engine_t *rep_eng = sio_examples_smart_light_world(&err);
+    sio_replay_result_t rep1, rep2;
+    SIO_ASSERT(sio_engine_replay_tape(rep_eng, &restored_tape, &rep1) == SIO_OK);
+    SIO_ASSERT(sio_engine_replay_tape(rep_eng, &restored_tape, &rep2) == SIO_OK);
+
+    const sio_snapshot_t *live_final = sio_engine_snapshot(live);
+    SIO_ASSERT(rep1.all_committed);
+    SIO_ASSERT(sio_snapshot_equals(rep1.final_snapshot, live_final));
+    SIO_ASSERT(sio_snapshot_equals(rep1.final_snapshot, rep2.final_snapshot));
+    SIO_ASSERT_EQ_INT(rep1.step_count, 5);
+    SIO_ASSERT_EQ_INT(rep1.output_count, live_outputs.count);
+    SIO_ASSERT_EQ_INT(rep2.output_count, live_outputs.count);
+    for (size_t i = 0; i < live_outputs.count; ++i) {
+        SIO_ASSERT(sio_output_equals(&rep1.all_outputs[i], &live_outputs.items[i]));
+        SIO_ASSERT(sio_output_equals(&rep2.all_outputs[i], &live_outputs.items[i]));
+    }
+
+    sio_snapshot_release(live_final);
+    sio_snapshot_release(s0);
+    sio_replay_result_free(&rep1);
+    sio_replay_result_free(&rep2);
+    sio_replay_tape_free(&restored_tape);
+    sio_replay_tape_free(&tape);
+    test_sink_free(&live_outputs);
+    sio_engine_destroy(rep_eng);
+    sio_engine_destroy(live);
+}
+
+/* 10. Output generation */
+typedef struct {
+    sio_engine_t *engine;
+    test_sink_log_t log;
+    bool sink_saw_committed_snapshot;
+} output_order_ctx_t;
+
+static void output_order_sink(const sio_output_t *out, void *ud) {
+    output_order_ctx_t *ctx = (output_order_ctx_t *)ud;
+    test_sink_cb(out, &ctx->log);
+    const sio_snapshot_t *during = sio_engine_snapshot(ctx->engine);
+    ctx->sink_saw_committed_snapshot =
+        (sio_snapshot_version(during) == out->snapshot_version) &&
+        sio_snapshot_get_bool(during, "light.desired_on", false);
+    sio_snapshot_release(during);
+}
+
+static void test_output_generation(void) {
+    sio_error_t err = {0};
+    sio_engine_t *engine = sio_examples_smart_light_world(&err);
+    SIO_ASSERT(engine != NULL);
+
+    output_order_ctx_t ctx = {.engine = engine, .log = {0}, .sink_saw_committed_snapshot = false};
+    sio_engine_add_output_sink(engine, output_order_sink, &ctx);
+
+    sio_input_t toggle, ok;
+    sio_input_init(&toggle, "user.switch.toggle", NULL, NULL);
+    sio_input_init(&ok, "device.feedback.success", NULL, NULL);
+
+    sio_evolution_result_t r1;
+    SIO_ASSERT(sio_engine_evolve(engine, &toggle, &r1) == SIO_OK);
+    SIO_ASSERT(r1.committed);
+    SIO_ASSERT_EQ_INT(r1.output_count, 1);
+    SIO_ASSERT_STREQ(r1.outputs[0].type, "device.command.turn_on");
+    SIO_ASSERT(ctx.sink_saw_committed_snapshot);
+    SIO_ASSERT_EQ_INT(ctx.log.count, 1);
+    sio_evolution_result_free(&r1);
+
+    sio_evolution_result_t r2;
+    SIO_ASSERT(sio_engine_evolve(engine, &ok, &r2) == SIO_OK);
+    SIO_ASSERT(r2.committed);
+    SIO_ASSERT_EQ_INT(r2.output_count, 0);
+    SIO_ASSERT_EQ_INT(ctx.log.count, 1);
+    sio_evolution_result_free(&r2);
+
+    sio_evolution_result_t r3;
+    SIO_ASSERT(sio_engine_evolve(engine, &toggle, &r3) == SIO_OK);
+    SIO_ASSERT(r3.committed);
+    SIO_ASSERT_EQ_INT(r3.output_count, 1);
+    SIO_ASSERT_STREQ(r3.outputs[0].type, "device.command.turn_off");
+    SIO_ASSERT_EQ_INT(ctx.log.count, 2);
+    sio_evolution_result_free(&r3);
+
+    sio_input_free(&toggle);
+    sio_input_free(&ok);
+    test_sink_free(&ctx.log);
+    sio_engine_destroy(engine);
+}
+
+/* 11. Failure feedback */
+static void test_failure_feedback(void) {
+    sio_error_t err = {0};
+    sio_engine_t *engine = sio_examples_smart_light_world(&err);
+    SIO_ASSERT(engine != NULL);
+
+    sio_input_t toggle, fail, ok;
+    sio_input_init(&toggle, "user.switch.toggle", NULL, NULL);
+    sio_kv_map_t fp;
+    sio_kv_map_init(&fp);
+    sio_kv_map_set_string(&fp, "reason", "bulb_unreachable");
+    sio_input_init(&fail, "device.feedback.failure", &fp, NULL);
+    sio_kv_map_free(&fp);
+    sio_input_init(&ok, "device.feedback.success", NULL, NULL);
+
+    /* 1. Toggle switch -> command emitted, actual_on still false */
+    sio_evolution_result_t r1;
+    SIO_ASSERT(sio_engine_evolve(engine, &toggle, &r1) == SIO_OK);
+    SIO_ASSERT_EQ_INT(r1.output_count, 1);
+    SIO_ASSERT_STREQ(r1.outputs[0].type, "device.command.turn_on");
+    SIO_ASSERT(sio_snapshot_get_bool(r1.snapshot, "switch.on", false));
+    SIO_ASSERT(sio_snapshot_get_bool(r1.snapshot, "light.desired_on", false));
+    SIO_ASSERT(!sio_snapshot_get_bool(r1.snapshot, "light.actual_on", true));
+    sio_evolution_result_free(&r1);
+
+    /* 2. Failure feedback -> actual_on remains false, error captured, alert emitted */
+    sio_evolution_result_t r2;
+    SIO_ASSERT(sio_engine_evolve(engine, &fail, &r2) == SIO_OK);
+    SIO_ASSERT(sio_snapshot_get_bool(r2.snapshot, "light.desired_on", false));
+    SIO_ASSERT(!sio_snapshot_get_bool(r2.snapshot, "light.actual_on", true));
+    SIO_ASSERT_STREQ(sio_snapshot_get_string(r2.snapshot, "light.last_error", ""), "bulb_unreachable");
+    SIO_ASSERT_EQ_INT(r2.output_count, 1);
+    SIO_ASSERT_STREQ(r2.outputs[0].type, "device.alert.command_failed");
+    sio_evolution_result_free(&r2);
+
+    /* 3. Subsequent success feedback -> actual_on converges to true and error clears */
+    sio_evolution_result_t r3;
+    SIO_ASSERT(sio_engine_evolve(engine, &ok, &r3) == SIO_OK);
+    SIO_ASSERT(sio_snapshot_get_bool(r3.snapshot, "light.actual_on", false));
+    SIO_ASSERT(!sio_snapshot_contains(r3.snapshot, "light.last_error"));
+    SIO_ASSERT_EQ_INT(r3.output_count, 0);
+    sio_evolution_result_free(&r3);
+
+    sio_input_free(&toggle);
+    sio_input_free(&fail);
+    sio_input_free(&ok);
+    sio_engine_destroy(engine);
+}
+
+/* 12. OutputSink synchronous re-entrancy guard */
+typedef struct {
+    sio_engine_t *engine;
+    sio_status_t observed_status;
+    bool snapshot_read_ok;
+} reentrant_ctx_t;
+
+static void reentrant_sink(const sio_output_t *out, void *ud) {
+    (void)out;
+    reentrant_ctx_t *ctx = (reentrant_ctx_t *)ud;
+
+    /* Reading snapshot inside sink must succeed safely */
+    const sio_snapshot_t *snap = sio_engine_snapshot(ctx->engine);
+    ctx->snapshot_read_ok = (snap != NULL && sio_snapshot_version(snap) == 1);
+    sio_snapshot_release(snap);
+
+    /* Calling evolve() synchronously inside sink must fail with SIO_ERR_REENTRANT, never deadlock */
+    sio_input_t nested_in;
+    sio_input_init(&nested_in, "user.switch.toggle", NULL, NULL);
+    sio_evolution_result_t nested_res;
+    ctx->observed_status = sio_engine_evolve(ctx->engine, &nested_in, &nested_res);
+    SIO_ASSERT(!nested_res.committed);
+    sio_evolution_result_free(&nested_res);
+    sio_input_free(&nested_in);
+}
+
+static void test_sink_reentrancy_guard(void) {
+    sio_error_t err = {0};
+    sio_engine_t *engine = sio_examples_smart_light_world(&err);
+    SIO_ASSERT(engine != NULL);
+
+    reentrant_ctx_t ctx = {.engine = engine, .observed_status = SIO_OK, .snapshot_read_ok = false};
+    sio_engine_add_output_sink(engine, reentrant_sink, &ctx);
+
+    sio_input_t in;
+    sio_input_init(&in, "user.switch.toggle", NULL, NULL);
+    sio_evolution_result_t res;
+    SIO_ASSERT(sio_engine_evolve(engine, &in, &res) == SIO_OK);
+    SIO_ASSERT(res.committed);
+    SIO_ASSERT(ctx.snapshot_read_ok);
+    SIO_ASSERT_EQ_INT(ctx.observed_status, SIO_ERR_REENTRANT);
+
+    sio_evolution_result_free(&res);
+    sio_input_free(&in);
+    sio_engine_destroy(engine);
+}
+
+/* 13. Strict JSON config & snapshot validation */
+static void test_strict_config_validation(void) {
+    sio_error_t err = {0};
+    const sio_snapshot_t *snap = NULL;
+    SIO_ASSERT_EQ_INT(
+        sio_snapshot_from_json_string("{\"version\": 1.5, \"state\": {}}", &snap, &err),
+        SIO_ERR_JSON_PARSE);
+
+    sio_world_config_t *cfg = NULL;
+    /* Unknown condition operator rejected at load time */
+    SIO_ASSERT_EQ_INT(
+        sio_world_config_from_json_string(
+            "{\"rules\":[{\"id\":\"r1\",\"kind\":\"input\",\"on_input\":\"x\","
+            "\"when\":[{\"key\":\"a\",\"op\":\"bogus_op\",\"value\":1}],\"actions\":[]}]}",
+            NULL,
+            &cfg,
+            &err),
+        SIO_ERR_JSON_PARSE);
+
+    /* Unknown action operator rejected at load time */
+    SIO_ASSERT_EQ_INT(
+        sio_world_config_from_json_string(
+            "{\"rules\":[{\"id\":\"r1\",\"kind\":\"input\",\"on_input\":\"x\","
+            "\"actions\":[{\"op\":\"teleport\",\"key\":\"a\"}]}]}",
+            NULL,
+            &cfg,
+            &err),
+        SIO_ERR_JSON_PARSE);
+
+    /* 'set' without value / from_key / from_payload rejected at load time */
+    SIO_ASSERT_EQ_INT(
+        sio_world_config_from_json_string(
+            "{\"rules\":[{\"id\":\"r1\",\"kind\":\"input\",\"on_input\":\"x\","
+            "\"actions\":[{\"op\":\"set\",\"key\":\"a\"}]}]}",
+            NULL,
+            &cfg,
+            &err),
+        SIO_ERR_JSON_PARSE);
+
+    /* Unknown invariant operator rejected at load time */
+    SIO_ASSERT_EQ_INT(
+        sio_world_config_from_json_string(
+            "{\"invariants\":[{\"id\":\"i1\",\"key\":\"a\",\"op\":\"magic\"}]}",
+            NULL,
+            &cfg,
+            &err),
+        SIO_ERR_JSON_PARSE);
+}
+
+/* 14. Multi-threaded concurrency (TSan stress test) */
+static void rule_inc_counter(const sio_snapshot_view_t *v, const sio_input_t *in, sio_proposal_t *p, void *ud) {
+    (void)in;
+    (void)ud;
+    const int64_t next = sio_view_get_int(v, "counter.raw", 0) + 1;
+    sio_proposal_set_int(p, "counter.raw", next);
+}
+
+static void rule_double_counter(const sio_snapshot_view_t *v, sio_proposal_t *p, void *ud) {
+    (void)ud;
+    sio_proposal_set_int(p, "counter.doubled", sio_view_get_int(v, "counter.raw", 0) * 2);
+}
+
+static bool inv_counter_consistent(const sio_snapshot_view_t *v, char *ebuf, size_t ecap, void *ud) {
+    (void)ud;
+    const int64_t raw = sio_view_get_int(v, "counter.raw", 0);
+    const int64_t dbl = sio_view_get_int(v, "counter.doubled", 0);
+    if (dbl != raw * 2) {
+        snprintf(ebuf, ecap, "doubled mismatch");
+        return false;
+    }
+    return true;
+}
+
+typedef struct {
+    sio_engine_t *engine;
+    int iterations;
+} mt_worker_arg_t;
+
+static void *mt_writer_thread(void *arg) {
+    mt_worker_arg_t *w = (mt_worker_arg_t *)arg;
+    sio_input_t in;
+    sio_input_init(&in, "inc", NULL, NULL);
+    for (int i = 0; i < w->iterations; ++i) {
+        sio_evolution_result_t res;
+        if (sio_engine_evolve(w->engine, &in, &res) != SIO_OK || !res.committed) {
+            sio_evolution_result_free(&res);
+            sio_input_free(&in);
+            return (void *)1;
+        }
+        sio_evolution_result_free(&res);
+    }
+    sio_input_free(&in);
+    return NULL;
+}
+
+static void *mt_reader_thread(void *arg) {
+    mt_worker_arg_t *w = (mt_worker_arg_t *)arg;
+    uint64_t last_ver = 0;
+    for (int i = 0; i < w->iterations; ++i) {
+        const sio_snapshot_t *snap = sio_engine_snapshot(w->engine);
+        const uint64_t ver = sio_snapshot_version(snap);
+        const int64_t raw = sio_snapshot_get_int(snap, "counter.raw", -1);
+        const int64_t dbl = sio_snapshot_get_int(snap, "counter.doubled", -1);
+        const bool ok = (ver >= last_ver) && (raw == (int64_t)ver) && (dbl == raw * 2);
+        last_ver = ver;
+        sio_snapshot_release(snap);
+        if (!ok) {
+            return (void *)1;
+        }
+    }
+    return NULL;
+}
+
+static void noop_mt_sink(const sio_output_t *out, void *ud) {
+    (void)out;
+    atomic_size_t *cnt = (atomic_size_t *)ud;
+    atomic_fetch_add_explicit(cnt, 1, memory_order_relaxed);
+}
+
+static void test_concurrent_evolution(void) {
+    sio_error_t err = {0};
+    sio_kv_map_t init;
+    sio_kv_map_init(&init);
+    sio_kv_map_set_int(&init, "counter.raw", 0);
+    sio_kv_map_set_int(&init, "counter.doubled", 0);
+
+    sio_world_config_t *cfg = sio_world_config_create();
+    const char *t_inc[] = {"inc"};
+    const char *w_raw[] = {"counter.raw"};
+    const char *w_dbl[] = {"counter.doubled"};
+    SIO_ASSERT(sio_world_config_add_input_rule(cfg, &(sio_input_rule_desc_t){
+        .id = "inc_raw", .trigger_inputs = t_inc, .trigger_count = 1, .writes = w_raw, .write_count = 1,
+        .enabled = true, .evaluate = rule_inc_counter}, &err) == SIO_OK);
+    SIO_ASSERT(sio_world_config_add_dependent_rule(cfg, &(sio_dependent_rule_desc_t){
+        .id = "dbl", .depends_on = w_raw, .depends_count = 1, .writes = w_dbl, .write_count = 1,
+        .enabled = true, .evaluate = rule_double_counter}, &err) == SIO_OK);
+    SIO_ASSERT(sio_world_config_add_invariant(cfg, &(sio_invariant_desc_t){
+        .id = "consistent", .check = inv_counter_consistent}, &err) == SIO_OK);
+
+    sio_engine_t *engine = sio_engine_create_from_state(&init, cfg, &err);
+    SIO_ASSERT(engine != NULL);
+    sio_kv_map_free(&init);
+    sio_world_config_destroy(cfg);
+
+    atomic_size_t sink_hits = 0;
+    sio_engine_add_output_sink(engine, noop_mt_sink, &sink_hits);
+
+    pthread_t writers[4];
+    pthread_t readers[2];
+    mt_worker_arg_t warg = {.engine = engine, .iterations = 100};
+    mt_worker_arg_t rarg = {.engine = engine, .iterations = 400};
+
+    for (int i = 0; i < 4; ++i) {
+        SIO_ASSERT(pthread_create(&writers[i], NULL, mt_writer_thread, &warg) == 0);
+    }
+    for (int i = 0; i < 2; ++i) {
+        SIO_ASSERT(pthread_create(&readers[i], NULL, mt_reader_thread, &rarg) == 0);
+    }
+    for (int i = 0; i < 4; ++i) {
+        void *rc = NULL;
+        SIO_ASSERT(pthread_join(writers[i], &rc) == 0 && rc == NULL);
+    }
+    for (int i = 0; i < 2; ++i) {
+        void *rc = NULL;
+        SIO_ASSERT(pthread_join(readers[i], &rc) == 0 && rc == NULL);
+    }
+
+    const sio_snapshot_t *final = sio_engine_snapshot(engine);
+    SIO_ASSERT_EQ_INT(sio_snapshot_version(final), 400);
+    SIO_ASSERT_EQ_INT(sio_snapshot_get_int(final, "counter.raw", 0), 400);
+    SIO_ASSERT_EQ_INT(sio_snapshot_get_int(final, "counter.doubled", 0), 800);
+    sio_snapshot_release(final);
+    sio_engine_destroy(engine);
+}
+
+/* 15. Zero-malloc Static World (double-buffered native C structs) */
+typedef struct {
+    uint64_t version;
+    int32_t a;
+    bool b;
+    int32_t c;
+    int32_t d;
+    int32_t e_hits;
+} static_dag_state_t;
+
+enum {
+    SF_A = 0,
+    SF_B = 1,
+    SF_C = 2,
+    SF_D = 3,
+    SF_E_HITS = 4
+};
+
+static void st_set_a(const sio_static_view_t *v, const sio_static_input_t *in, sio_static_proposal_t *p, void *ud) {
+    (void)v;
+    (void)ud;
+    int32_t val = 0;
+    if (in->payload_size == sizeof(val)) {
+        memcpy(&val, in->payload, sizeof(val));
+    }
+    if (val == -999) {
+        sio_static_emit(p, 77U, NULL, 0);
+        sio_static_fail(p, "bad static value");
+        return;
+    }
+    sio_static_set_i32(p, SF_A, val);
+}
+
+static void st_set_a_conflict(const sio_static_view_t *v, const sio_static_input_t *in, sio_static_proposal_t *p, void *ud) {
+    (void)v;
+    (void)in;
+    (void)ud;
+    sio_static_set_i32(p, SF_A, 12345);
+}
+
+static void st_derive_b(const sio_static_view_t *v, sio_static_proposal_t *p, void *ud) {
+    (void)ud;
+    const static_dag_state_t *s = (const static_dag_state_t *)v->state;
+    sio_static_set_bool(p, SF_B, s->a > 0);
+}
+
+static void st_derive_c(const sio_static_view_t *v, sio_static_proposal_t *p, void *ud) {
+    (void)ud;
+    const static_dag_state_t *s = (const static_dag_state_t *)v->state;
+    sio_static_set_i32(p, SF_C, s->a * 2);
+}
+
+static void st_derive_d(const sio_static_view_t *v, sio_static_proposal_t *p, void *ud) {
+    (void)ud;
+    const static_dag_state_t *s = (const static_dag_state_t *)v->state;
+    sio_static_set_i32(p, SF_D, (s->b ? 100 : 0) + s->c);
+    sio_static_emit(p, 1U, &s->c, sizeof(s->c));
+}
+
+static void st_derive_e(const sio_static_view_t *v, sio_static_proposal_t *p, void *ud) {
+    (void)ud;
+    const static_dag_state_t *s = (const static_dag_state_t *)v->state;
+    sio_static_set_i32(p, SF_E_HITS, s->e_hits + 1);
+}
+
+static bool st_inv_a_limit(const sio_static_view_t *v, char *ebuf, size_t ecap, void *ud) {
+    (void)ud;
+    const static_dag_state_t *s = (const static_dag_state_t *)v->state;
+    if (s->a > 1000) {
+        snprintf(ebuf, ecap, "a > 1000");
+        return false;
+    }
+    return true;
+}
+
+typedef struct {
+    sio_static_world_t *world;
+    sio_status_t reenter_status;
+    size_t sink_count;
+} static_sink_ctx_t;
+
+static void static_reenter_sink(const sio_static_output_t *out, void *ud) {
+    (void)out;
+    static_sink_ctx_t *ctx = (static_sink_ctx_t *)ud;
+    ctx->sink_count++;
+    const sio_static_input_t nested = {.type = 1U, .payload_size = 0};
+    sio_static_result_t nres;
+    ctx->reenter_status = sio_static_world_evolve(ctx->world, &nested, &nres);
+}
+
+static void test_static_world_zero_malloc(void) {
+    static_dag_state_t ba, bb, bw;
+    static_dag_state_t ra, rb, rw;
+    sio_static_world_t world;
+
+    const sio_static_field_desc_t flds[] = {
+        {SF_A, "a", offsetof(static_dag_state_t, a), sizeof(int32_t), SIO_STATIC_FLD_I32},
+        {SF_B, "b", offsetof(static_dag_state_t, b), sizeof(bool), SIO_STATIC_FLD_BOOL},
+        {SF_C, "c", offsetof(static_dag_state_t, c), sizeof(int32_t), SIO_STATIC_FLD_I32},
+        {SF_D, "d", offsetof(static_dag_state_t, d), sizeof(int32_t), SIO_STATIC_FLD_I32},
+        {SF_E_HITS, "e_hits", offsetof(static_dag_state_t, e_hits), sizeof(int32_t), SIO_STATIC_FLD_I32},
+    };
+    const sio_static_schema_t schema = {
+        .state_size = sizeof(static_dag_state_t),
+        .fields = flds,
+        .field_count = 5,
+        .has_version_field = true,
+        .version_field_offset = offsetof(static_dag_state_t, version),
+        .conflict_policy = SIO_CONFLICT_VALUE_MISMATCH,
+    };
+
+    const static_dag_state_t init = {.version = 0, .a = 0, .b = false, .c = 0, .d = 0, .e_hits = 0};
+    const sio_static_input_rule_t in_rules[] = {
+        {.id = "set_a", .trigger_inputs = {1U}, .trigger_count = 1, .writes_mask = (1ULL << SF_A),
+         .enabled = true, .evaluate = st_set_a},
+        {.id = "conflict_a", .trigger_inputs = {99U}, .trigger_count = 1, .writes_mask = (1ULL << SF_A),
+         .enabled = true, .evaluate = st_set_a_conflict},
+    };
+    const sio_static_dep_rule_t dep_rules[] = {
+        {.id = "derive_b", .depends_mask = (1ULL << SF_A), .writes_mask = (1ULL << SF_B),
+         .enabled = true, .evaluate = st_derive_b},
+        {.id = "derive_c", .depends_mask = (1ULL << SF_A), .writes_mask = (1ULL << SF_C),
+         .enabled = true, .evaluate = st_derive_c},
+        {.id = "derive_d", .depends_mask = (1ULL << SF_B) | (1ULL << SF_C), .writes_mask = (1ULL << SF_D),
+         .enabled = true, .evaluate = st_derive_d},
+        {.id = "derive_e", .depends_mask = (1ULL << SF_B), .writes_mask = (1ULL << SF_E_HITS),
+         .enabled = true, .evaluate = st_derive_e},
+    };
+    const sio_static_invariant_t invs[] = {
+        {.id = "a_limit", .check = st_inv_a_limit},
+    };
+
+    sio_error_t err = {0};
+    SIO_ASSERT(sio_static_world_init(
+        &world, &schema, &init, &ba, &bb, &bw, in_rules, 2, dep_rules, 4, invs, 1, &err) == SIO_OK);
+
+    /* Cycle rejection in static world */
+    sio_static_world_t bad_world;
+    const sio_static_dep_rule_t cyclic_deps[] = {
+        {.id = "c1", .depends_mask = (1ULL << SF_A), .writes_mask = (1ULL << SF_B), .enabled = true, .evaluate = st_derive_b},
+        {.id = "c2", .depends_mask = (1ULL << SF_B), .writes_mask = (1ULL << SF_A), .enabled = true, .evaluate = st_derive_b},
+    };
+    SIO_ASSERT_EQ_INT(
+        sio_static_world_init(&bad_world, &schema, &init, &ra, &rb, &rw, NULL, 0, cyclic_deps, 2, NULL, 0, &err),
+        SIO_ERR_CYCLE_DETECTED);
+
+    static_sink_ctx_t sctx = {.world = &world, .reenter_status = SIO_OK, .sink_count = 0};
+    sio_static_world_set_sink(&world, static_reenter_sink, &sctx);
+
+    /* Hold pointer to published buffer v0 before evolution */
+    uint64_t v0_num = 0;
+    const static_dag_state_t *s0_ptr = (const static_dag_state_t *)sio_static_world_snapshot(&world, &v0_num);
+    SIO_ASSERT_EQ_INT(v0_num, 0);
+
+    sio_static_input_t in1 = {.type = 1U, .payload_size = sizeof(int32_t)};
+    const int32_t val5 = 5;
+    memcpy(in1.payload, &val5, sizeof(val5));
+
+    sio_static_result_t r1;
+    SIO_ASSERT(sio_static_world_evolve(&world, &in1, &r1) == SIO_OK);
+    SIO_ASSERT(r1.committed);
+    SIO_ASSERT_EQ_INT(sctx.reenter_status, SIO_ERR_REENTRANT);
+    SIO_ASSERT_EQ_INT(sctx.sink_count, 1);
+
+    const static_dag_state_t *s1 = (const static_dag_state_t *)r1.snapshot;
+    SIO_ASSERT_EQ_INT(s1->version, 1);
+    SIO_ASSERT_EQ_INT(s1->a, 5);
+    SIO_ASSERT(s1->b);
+    SIO_ASSERT_EQ_INT(s1->c, 10);
+    SIO_ASSERT_EQ_INT(s1->d, 110);
+    SIO_ASSERT_EQ_INT(s1->e_hits, 1);
+    /* Previously held double-buffer s0_ptr remains immutable! */
+    SIO_ASSERT_EQ_INT(s0_ptr->version, 0);
+    SIO_ASSERT_EQ_INT(s0_ptr->a, 0);
+
+    /* Step 2: a = 7 -> b unchanged -> derive_e skipped incrementally! */
+    const int32_t val7 = 7;
+    sio_static_input_t in2 = {.type = 1U, .payload_size = sizeof(int32_t)};
+    memcpy(in2.payload, &val7, sizeof(val7));
+    sio_static_result_t r2;
+    SIO_ASSERT(sio_static_world_evolve(&world, &in2, &r2) == SIO_OK);
+    const static_dag_state_t *s2 = (const static_dag_state_t *)r2.snapshot;
+    SIO_ASSERT_EQ_INT(s2->version, 2);
+    SIO_ASSERT_EQ_INT(s2->d, 114);
+    SIO_ASSERT_EQ_INT(s2->e_hits, 1);
+
+    /* Invariant violation & explicit failure rollback atomically */
+    const int32_t val_bad = 2000;
+    sio_static_input_t in_bad = {.type = 1U, .payload_size = sizeof(int32_t)};
+    memcpy(in_bad.payload, &val_bad, sizeof(val_bad));
+    sio_static_result_t r_bad;
+    SIO_ASSERT_EQ_INT(sio_static_world_evolve(&world, &in_bad, &r_bad), SIO_ERR_INVARIANT_FAILED);
+    SIO_ASSERT(!r_bad.committed);
+    SIO_ASSERT_EQ_INT(sctx.sink_count, 2);
+
+    /* Deterministic zero-malloc replay */
+    const sio_static_input_t seq[2] = {in1, in2};
+    sio_static_output_t rep_outs[8];
+    uint64_t rep_ver = 0;
+    size_t rep_out_cnt = 0;
+    bool all_ok = false;
+    SIO_ASSERT(sio_static_world_replay(
+        &world, &init, 0, &ra, &rb, &rw, seq, 2,
+        &rep_ver, rep_outs, 8, &rep_out_cnt, &all_ok, &err) == SIO_OK);
+    SIO_ASSERT(all_ok);
+    SIO_ASSERT_EQ_INT(rep_ver, 2);
+    SIO_ASSERT_EQ_INT(rep_out_cnt, 2);
+}
+
+/* 16. Crash-safe Persistence (Atomic Checkpoint + WAL + Truncated-Tail Power Loss Recovery) */
+static void test_persistence_checkpoint_wal(void) {
+    char ckpt_path[128], wal_path[128];
+    const long pid = (long)getpid();
+    snprintf(ckpt_path, sizeof(ckpt_path), "/tmp/sio_test_%ld.ckpt", pid);
+    snprintf(wal_path, sizeof(wal_path), "/tmp/sio_test_%ld.wal", pid);
+    (void)unlink(ckpt_path);
+    (void)unlink(wal_path);
+
+    sio_error_t err = {0};
+    sio_engine_t *eng = sio_examples_smart_light_world(&err);
+    SIO_ASSERT(eng != NULL);
+
+    /* Step 1: evolve toggle -> save atomic checkpoint at v1 */
+    sio_input_t in_tog, in_ok;
+    sio_input_init(&in_tog, "user.switch.toggle", NULL, "panel");
+    sio_input_init(&in_ok, "device.feedback.success", NULL, "bulb");
+
+    sio_evolution_result_t r1;
+    SIO_ASSERT(sio_engine_evolve(eng, &in_tog, &r1) == SIO_OK);
+    SIO_ASSERT(sio_persist_save_snapshot(ckpt_path, r1.snapshot, &err) == SIO_OK);
+    sio_evolution_result_free(&r1);
+
+    /* Step 2: append 2 further inputs into WAL and evolve live engine to v3 */
+    sio_wal_t *wal = NULL;
+    SIO_ASSERT(sio_wal_open(wal_path, true, &wal, &err) == SIO_OK);
+    SIO_ASSERT(sio_wal_append(wal, &in_ok, &err) == SIO_OK);
+    SIO_ASSERT(sio_wal_append(wal, &in_tog, &err) == SIO_OK);
+    sio_wal_close(wal);
+
+    sio_evolution_result_t r2, r3;
+    SIO_ASSERT(sio_engine_evolve(eng, &in_ok, &r2) == SIO_OK);
+    SIO_ASSERT(sio_engine_evolve(eng, &in_tog, &r3) == SIO_OK);
+    const sio_snapshot_t *expected_snap = sio_snapshot_retain(r3.snapshot);
+    sio_evolution_result_free(&r2);
+    sio_evolution_result_free(&r3);
+    sio_engine_destroy(eng);
+
+    /* Simulate mid-write power loss at EOF of WAL (partial SIOW header + payload bytes) */
+    const int wfd = open(wal_path, O_WRONLY | O_APPEND);
+    SIO_ASSERT(wfd >= 0);
+    const uint8_t partial_tail[12] = {'S', 'I', 'O', 'W', 1, 0, 0, 0, 50, 0, 0, 0};
+    SIO_ASSERT(write(wfd, partial_tail, sizeof(partial_tail)) == (ssize_t)sizeof(partial_tail));
+    close(wfd);
+
+    /* Recover from checkpoint + WAL: must recover exact v3 state and report truncated tail ignored */
+    sio_world_config_t *cfg = sio_examples_smart_light_config(&err);
+    sio_engine_t *recovered = NULL;
+    size_t replayed_count = 0;
+    bool tail_ignored = false;
+    SIO_ASSERT(sio_persist_recover_engine(
+        cfg, NULL, ckpt_path, wal_path, &recovered, &replayed_count, &tail_ignored, &err) == SIO_OK);
+    SIO_ASSERT_EQ_INT(replayed_count, 2);
+    SIO_ASSERT(tail_ignored);
+
+    const sio_snapshot_t *rec_snap = sio_engine_snapshot(recovered);
+    SIO_ASSERT(sio_snapshot_equals(rec_snap, expected_snap));
+
+    sio_snapshot_release(rec_snap);
+    sio_snapshot_release(expected_snap);
+    sio_engine_destroy(recovered);
+
+    /* Mid-file WAL corruption must fail explicitly instead of silently ignoring */
+    const int cfd = open(wal_path, O_WRONLY);
+    SIO_ASSERT(cfd >= 0);
+    const uint8_t corrupt_byte = 0xFFU;
+    SIO_ASSERT(lseek(cfd, 20, SEEK_SET) == 20);
+    SIO_ASSERT(write(cfd, &corrupt_byte, 1) == 1);
+    close(cfd);
+
+    sio_engine_t *bad_rec = NULL;
+    SIO_ASSERT_EQ_INT(
+        sio_persist_recover_engine(cfg, NULL, ckpt_path, wal_path, &bad_rec, NULL, NULL, &err),
+        SIO_ERR_JSON_PARSE);
+    SIO_ASSERT(bad_rec == NULL);
+
+    sio_world_config_destroy(cfg);
+    sio_input_free(&in_tog);
+    sio_input_free(&in_ok);
+    (void)unlink(ckpt_path);
+    (void)unlink(wal_path);
+}
+
+typedef struct {
+    const char *name;
+    void (*fn)(void);
+} test_case_entry_t;
+
+int main(int argc, char **argv) {
+    const test_case_entry_t cases[] = {
+        {"snapshot_immutability", test_snapshot_immutability},
+        {"state_evolution", test_state_evolution},
+        {"dependency_propagation", test_dependency_propagation},
+        {"cycle_rejection", test_cycle_rejection},
+        {"atomic_commit", test_atomic_commit},
+        {"conflict_detection", test_conflict_detection},
+        {"dynamic_configuration", test_dynamic_configuration},
+        {"snapshot_serialization", test_snapshot_serialization},
+        {"deterministic_replay", test_deterministic_replay},
+        {"output_generation", test_output_generation},
+        {"failure_feedback", test_failure_feedback},
+        {"sink_reentrancy_guard", test_sink_reentrancy_guard},
+        {"strict_config_validation", test_strict_config_validation},
+        {"concurrent_evolution", test_concurrent_evolution},
+        {"static_world_zero_malloc", test_static_world_zero_malloc},
+        {"persistence_checkpoint_wal", test_persistence_checkpoint_wal},
+    };
+    const size_t case_count = sizeof(cases) / sizeof(cases[0]);
+
+    const char *filter = NULL;
+    for (int i = 1; i < argc; ++i) {
+        if (strncmp(argv[i], "--case=", 7) == 0) {
+            filter = argv[i] + 7;
+        }
+    }
+
+    int ran = 0;
+    for (size_t i = 0; i < case_count; ++i) {
+        if (filter && strcmp(cases[i].name, filter) != 0) {
+            continue;
+        }
+        cases[i].fn();
+        printf("[PASS] %s\n", cases[i].name);
+        ++ran;
+    }
+
+    if (ran == 0) {
+        fprintf(stderr, "No matching test case for filter: %s\n", filter ? filter : "");
+        return 2;
+    }
+    return 0;
+}

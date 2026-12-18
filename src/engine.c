@@ -1,0 +1,1591 @@
+#include "internal.h"
+
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Proposal implementation */
+void sio_proposal_init(sio_proposal_t *prop) {
+    memset(prop, 0, sizeof(*prop));
+}
+
+void sio_proposal_free(sio_proposal_t *prop) {
+    if (!prop) {
+        return;
+    }
+    for (size_t i = 0; i < prop->write_count; ++i) {
+        free(prop->writes[i].key);
+        sio_value_free(&prop->writes[i].value);
+    }
+    free(prop->writes);
+    for (size_t i = 0; i < prop->output_count; ++i) {
+        free(prop->outputs[i].type);
+        sio_kv_map_free(&prop->outputs[i].payload);
+    }
+    free(prop->outputs);
+    free(prop->failure_reason);
+    memset(prop, 0, sizeof(*prop));
+}
+
+static _Thread_local const sio_engine_t *g_dispatching_engine = NULL;
+
+static sio_status_t proposal_fail_oom(sio_proposal_t *prop) {
+    sio_proposal_fail(prop, "out of memory staging proposal");
+    return SIO_ERR_OOM;
+}
+
+sio_status_t sio_proposal_set(sio_proposal_t *prop, const char *key, const sio_value_t *value) {
+    if (!prop || !key || key[0] == '\0' || !value) {
+        return SIO_ERR_INVALID_ARG;
+    }
+    if (prop->write_count == prop->write_capacity) {
+        const size_t new_cap = prop->write_capacity == 0 ? 8 : prop->write_capacity * 2;
+        sio_proposed_write_t *arr =
+            (sio_proposed_write_t *)realloc(prop->writes, new_cap * sizeof(sio_proposed_write_t));
+        if (!arr) {
+            return proposal_fail_oom(prop);
+        }
+        prop->writes = arr;
+        prop->write_capacity = new_cap;
+    }
+    sio_proposed_write_t *w = &prop->writes[prop->write_count];
+    w->op = SIO_WRITE_SET;
+    w->key = sio_strdup(key);
+    if (!w->key || sio_value_copy(&w->value, value) != SIO_OK) {
+        free(w->key);
+        return proposal_fail_oom(prop);
+    }
+    prop->write_count++;
+    return SIO_OK;
+}
+
+sio_status_t sio_proposal_set_bool(sio_proposal_t *prop, const char *key, bool value) {
+    const sio_value_t v = sio_value_bool(value);
+    return sio_proposal_set(prop, key, &v);
+}
+
+sio_status_t sio_proposal_set_int(sio_proposal_t *prop, const char *key, int64_t value) {
+    const sio_value_t v = sio_value_int(value);
+    return sio_proposal_set(prop, key, &v);
+}
+
+sio_status_t sio_proposal_set_double(sio_proposal_t *prop, const char *key, double value) {
+    const sio_value_t v = sio_value_double(value);
+    return sio_proposal_set(prop, key, &v);
+}
+
+sio_status_t sio_proposal_set_string(sio_proposal_t *prop, const char *key, const char *value) {
+    sio_value_t v = sio_value_string(value);
+    if (!v.as.str_val) {
+        return proposal_fail_oom(prop);
+    }
+    const sio_status_t st = sio_proposal_set(prop, key, &v);
+    sio_value_free(&v);
+    return st;
+}
+
+sio_status_t sio_proposal_set_null(sio_proposal_t *prop, const char *key) {
+    const sio_value_t v = sio_value_null();
+    return sio_proposal_set(prop, key, &v);
+}
+
+sio_status_t sio_proposal_erase(sio_proposal_t *prop, const char *key) {
+    if (!prop || !key || key[0] == '\0') {
+        return SIO_ERR_INVALID_ARG;
+    }
+    if (prop->write_count == prop->write_capacity) {
+        const size_t new_cap = prop->write_capacity == 0 ? 8 : prop->write_capacity * 2;
+        sio_proposed_write_t *arr =
+            (sio_proposed_write_t *)realloc(prop->writes, new_cap * sizeof(sio_proposed_write_t));
+        if (!arr) {
+            return proposal_fail_oom(prop);
+        }
+        prop->writes = arr;
+        prop->write_capacity = new_cap;
+    }
+    sio_proposed_write_t *w = &prop->writes[prop->write_count];
+    w->op = SIO_WRITE_ERASE;
+    w->key = sio_strdup(key);
+    if (!w->key) {
+        return proposal_fail_oom(prop);
+    }
+    w->value = sio_value_null();
+    prop->write_count++;
+    return SIO_OK;
+}
+
+sio_status_t sio_proposal_emit(
+    sio_proposal_t *prop,
+    const char *output_type,
+    const sio_kv_map_t *payload_or_null) {
+    if (!prop || !output_type || output_type[0] == '\0') {
+        return SIO_ERR_INVALID_ARG;
+    }
+    if (prop->output_count == prop->output_capacity) {
+        const size_t new_cap = prop->output_capacity == 0 ? 4 : prop->output_capacity * 2;
+        sio_proposed_output_t *arr =
+            (sio_proposed_output_t *)realloc(prop->outputs, new_cap * sizeof(sio_proposed_output_t));
+        if (!arr) {
+            return proposal_fail_oom(prop);
+        }
+        prop->outputs = arr;
+        prop->output_capacity = new_cap;
+    }
+    sio_proposed_output_t *out = &prop->outputs[prop->output_count];
+    out->type = sio_strdup(output_type);
+    if (!out->type) {
+        return proposal_fail_oom(prop);
+    }
+    if (payload_or_null) {
+        if (sio_kv_map_clone(&out->payload, payload_or_null) != SIO_OK) {
+            free(out->type);
+            return proposal_fail_oom(prop);
+        }
+    } else {
+        sio_kv_map_init(&out->payload);
+    }
+    prop->output_count++;
+    return SIO_OK;
+}
+
+void sio_proposal_fail(sio_proposal_t *prop, const char *reason) {
+    if (!prop) {
+        return;
+    }
+    prop->failed = true;
+    free(prop->failure_reason);
+    prop->failure_reason = sio_strdup((reason && reason[0] != '\0') ? reason : "rule rejected evolution");
+}
+
+/* Compiled world DAG */
+typedef struct {
+    atomic_size_t ref_count;
+    sio_conflict_policy_t conflict_policy;
+
+    sio_owned_input_rule_t *input_rules;
+    size_t input_rule_count;
+
+    sio_owned_dependent_rule_t *dependent_rules_dag;
+    size_t dependent_rule_count;
+
+    sio_owned_invariant_t *invariants;
+    size_t invariant_count;
+} sio_compiled_world_t;
+
+typedef struct {
+    uint64_t id;
+    sio_output_sink_fn sink;
+    void *user_data;
+} sio_sink_entry_t;
+
+struct sio_engine {
+    pthread_mutex_t evolve_mutex;
+    pthread_mutex_t snapshot_mutex;
+    pthread_mutex_t sinks_mutex;
+
+    const sio_snapshot_t *published_snapshot;
+    sio_world_config_t *active_config;
+    sio_compiled_world_t *compiled_world;
+
+    uint64_t next_sink_id;
+    sio_sink_entry_t *sinks;
+    size_t sink_count;
+    size_t sink_capacity;
+};
+
+static sio_engine_t *as_mut_engine(const sio_engine_t *e) {
+    return (sio_engine_t *)(uintptr_t)e;
+}
+
+static sio_compiled_world_t *compiled_world_retain(sio_compiled_world_t *w) {
+    if (w) {
+        atomic_fetch_add_explicit(&w->ref_count, 1, memory_order_relaxed);
+    }
+    return w;
+}
+
+static void compiled_world_release(sio_compiled_world_t *w) {
+    if (!w) {
+        return;
+    }
+    if (atomic_fetch_sub_explicit(&w->ref_count, 1, memory_order_acq_rel) == 1) {
+        for (size_t i = 0; i < w->input_rule_count; ++i) {
+            sio_owned_input_rule_free(&w->input_rules[i]);
+        }
+        free(w->input_rules);
+        for (size_t i = 0; i < w->dependent_rule_count; ++i) {
+            sio_owned_dependent_rule_free(&w->dependent_rules_dag[i]);
+        }
+        free(w->dependent_rules_dag);
+        for (size_t i = 0; i < w->invariant_count; ++i) {
+            sio_owned_invariant_free(&w->invariants[i]);
+        }
+        free(w->invariants);
+        free(w);
+    }
+}
+
+static bool find_cycle_dfs(
+    size_t u,
+    size_t n,
+    const bool *adj,
+    int *color,
+    size_t *stack,
+    size_t *stack_len,
+    const sio_owned_dependent_rule_t *rules,
+    char *out_msg,
+    size_t out_cap) {
+    color[u] = 1;
+    stack[(*stack_len)++] = u;
+    for (size_t v = 0; v < n; ++v) {
+        if (!adj[u * n + v]) {
+            continue;
+        }
+        if (color[v] == 1) {
+            size_t start = 0;
+            while (start < *stack_len && stack[start] != v) {
+                ++start;
+            }
+            size_t pos = 0;
+            for (size_t k = start; k < *stack_len && pos + 8 < out_cap; ++k) {
+                if (k > start) {
+                    pos += (size_t)snprintf(out_msg + pos, out_cap - pos, " -> ");
+                }
+                pos += (size_t)snprintf(out_msg + pos, out_cap - pos, "%s", rules[stack[k]].id);
+            }
+            if (pos + 8 < out_cap) {
+                snprintf(out_msg + pos, out_cap - pos, " -> %s", rules[v].id);
+            }
+            return true;
+        }
+        if (color[v] == 0) {
+            if (find_cycle_dfs(v, n, adj, color, stack, stack_len, rules, out_msg, out_cap)) {
+                return true;
+            }
+        }
+    }
+    (*stack_len)--;
+    color[u] = 2;
+    return false;
+}
+
+static sio_status_t compile_world_config(
+    const sio_world_config_t *config,
+    sio_compiled_world_t **out_world,
+    sio_error_t *err) {
+    *out_world = NULL;
+    sio_compiled_world_t *cw = (sio_compiled_world_t *)calloc(1, sizeof(sio_compiled_world_t));
+    if (!cw) {
+        return SIO_ERR_OOM;
+    }
+    atomic_init(&cw->ref_count, 1);
+    cw->conflict_policy = config->conflict_policy;
+
+    sio_str_set_t seen_rule_ids;
+    sio_str_set_init(&seen_rule_ids);
+
+    if (config->input_rule_count > 0) {
+        cw->input_rules =
+            (sio_owned_input_rule_t *)calloc(config->input_rule_count, sizeof(sio_owned_input_rule_t));
+        if (!cw->input_rules) {
+            sio_str_set_free(&seen_rule_ids);
+            compiled_world_release(cw);
+            return SIO_ERR_OOM;
+        }
+    }
+    for (size_t i = 0; i < config->input_rule_count; ++i) {
+        const sio_owned_input_rule_t *r = &config->input_rules[i];
+        if (sio_str_set_contains(&seen_rule_ids, r->id)) {
+            sio_error_set(err, SIO_ERR_DUPLICATE_ID, "Duplicate rule id: %s", r->id);
+            sio_str_set_free(&seen_rule_ids);
+            compiled_world_release(cw);
+            return SIO_ERR_DUPLICATE_ID;
+        }
+        sio_str_set_add(&seen_rule_ids, r->id);
+        if (sio_owned_input_rule_clone(&cw->input_rules[cw->input_rule_count], r) != SIO_OK) {
+            sio_str_set_free(&seen_rule_ids);
+            compiled_world_release(cw);
+            return SIO_ERR_OOM;
+        }
+        cw->input_rule_count++;
+    }
+
+    const size_t n = config->dependent_rule_count;
+    for (size_t i = 0; i < n; ++i) {
+        const sio_owned_dependent_rule_t *r = &config->dependent_rules[i];
+        if (sio_str_set_contains(&seen_rule_ids, r->id)) {
+            sio_error_set(err, SIO_ERR_DUPLICATE_ID, "Duplicate rule id: %s", r->id);
+            sio_str_set_free(&seen_rule_ids);
+            compiled_world_release(cw);
+            return SIO_ERR_DUPLICATE_ID;
+        }
+        sio_str_set_add(&seen_rule_ids, r->id);
+
+        for (size_t w = 0; w < r->writes.count; ++w) {
+            if (sio_str_set_contains(&r->depends_on, r->writes.items[w])) {
+                sio_error_set(
+                    err,
+                    SIO_ERR_CYCLE_DETECTED,
+                    "Cyclic dependency detected: rule '%s' depends on and writes '%s'",
+                    r->id,
+                    r->writes.items[w]);
+                sio_str_set_free(&seen_rule_ids);
+                compiled_world_release(cw);
+                return SIO_ERR_CYCLE_DETECTED;
+            }
+        }
+    }
+    sio_str_set_free(&seen_rule_ids);
+
+    sio_str_set_t seen_inv_ids;
+    sio_str_set_init(&seen_inv_ids);
+    if (config->invariant_count > 0) {
+        cw->invariants = (sio_owned_invariant_t *)calloc(config->invariant_count, sizeof(sio_owned_invariant_t));
+        if (!cw->invariants) {
+            sio_str_set_free(&seen_inv_ids);
+            compiled_world_release(cw);
+            return SIO_ERR_OOM;
+        }
+    }
+    for (size_t i = 0; i < config->invariant_count; ++i) {
+        const sio_owned_invariant_t *inv = &config->invariants[i];
+        if (sio_str_set_contains(&seen_inv_ids, inv->id)) {
+            sio_error_set(err, SIO_ERR_DUPLICATE_ID, "Duplicate invariant id: %s", inv->id);
+            sio_str_set_free(&seen_inv_ids);
+            compiled_world_release(cw);
+            return SIO_ERR_DUPLICATE_ID;
+        }
+        sio_str_set_add(&seen_inv_ids, inv->id);
+        if (sio_owned_invariant_clone(&cw->invariants[cw->invariant_count], inv) != SIO_OK) {
+            sio_str_set_free(&seen_inv_ids);
+            compiled_world_release(cw);
+            return SIO_ERR_OOM;
+        }
+        cw->invariant_count++;
+    }
+    sio_str_set_free(&seen_inv_ids);
+
+    if (n == 0) {
+        *out_world = cw;
+        return SIO_OK;
+    }
+
+    /* Kahn's topological sort with deterministic lexicographic ID tie-breaking. */
+    bool *adj = (bool *)calloc(n * n, sizeof(bool));
+    size_t *in_deg = (size_t *)calloc(n, sizeof(size_t));
+    bool *done = (bool *)calloc(n, sizeof(bool));
+    cw->dependent_rules_dag = (sio_owned_dependent_rule_t *)calloc(n, sizeof(sio_owned_dependent_rule_t));
+    if (!adj || !in_deg || !done || !cw->dependent_rules_dag) {
+        free(adj);
+        free(in_deg);
+        free(done);
+        compiled_world_release(cw);
+        return SIO_ERR_OOM;
+    }
+
+    for (size_t i = 0; i < n; ++i) {
+        const sio_owned_dependent_rule_t *ri = &config->dependent_rules[i];
+        for (size_t w = 0; w < ri->writes.count; ++w) {
+            const char *wkey = ri->writes.items[w];
+            for (size_t j = 0; j < n; ++j) {
+                if (sio_str_set_contains(&config->dependent_rules[j].depends_on, wkey)) {
+                    if (!adj[i * n + j]) {
+                        adj[i * n + j] = true;
+                        in_deg[j]++;
+                    }
+                }
+            }
+        }
+    }
+
+    while (cw->dependent_rule_count < n) {
+        size_t best = n;
+        for (size_t i = 0; i < n; ++i) {
+            if (!done[i] && in_deg[i] == 0) {
+                if (best == n || strcmp(config->dependent_rules[i].id, config->dependent_rules[best].id) < 0) {
+                    best = i;
+                }
+            }
+        }
+        if (best == n) {
+            int *color = (int *)calloc(n, sizeof(int));
+            size_t *stack = (size_t *)calloc(n, sizeof(size_t));
+            size_t stack_len = 0;
+            char cycle_buf[192] = "unknown cycle";
+            if (color && stack) {
+                for (size_t i = 0; i < n; ++i) {
+                    if (!done[i] && color[i] == 0) {
+                        if (find_cycle_dfs(
+                                i, n, adj, color, stack, &stack_len, config->dependent_rules, cycle_buf, sizeof(cycle_buf))) {
+                            break;
+                        }
+                    }
+                }
+            }
+            free(color);
+            free(stack);
+            free(adj);
+            free(in_deg);
+            free(done);
+            compiled_world_release(cw);
+            sio_error_set(err, SIO_ERR_CYCLE_DETECTED, "Cyclic dependency detected: %s", cycle_buf);
+            return SIO_ERR_CYCLE_DETECTED;
+        }
+        done[best] = true;
+        if (sio_owned_dependent_rule_clone(
+                &cw->dependent_rules_dag[cw->dependent_rule_count], &config->dependent_rules[best]) != SIO_OK) {
+            free(adj);
+            free(in_deg);
+            free(done);
+            compiled_world_release(cw);
+            return SIO_ERR_OOM;
+        }
+        cw->dependent_rule_count++;
+        for (size_t v = 0; v < n; ++v) {
+            if (adj[best * n + v]) {
+                in_deg[v]--;
+            }
+        }
+    }
+
+    free(adj);
+    free(in_deg);
+    free(done);
+    *out_world = cw;
+    return SIO_OK;
+}
+
+static sio_status_t seed_defaults(
+    const sio_snapshot_t *base,
+    const sio_world_config_t *config,
+    uint64_t next_version,
+    const sio_snapshot_t **out_snap,
+    sio_error_t *err) {
+    *out_snap = sio_snapshot_retain(base);
+    if (!config || !config->has_default_state || config->default_state.count == 0) {
+        return SIO_OK;
+    }
+    sio_snapshot_delta_t delta;
+    sio_snapshot_delta_init(&delta);
+    for (size_t i = 0; i < config->default_state.count; ++i) {
+        if (!sio_snapshot_contains(base, config->default_state.items[i].key)) {
+            if (sio_kv_map_set(
+                    &delta.upserts, config->default_state.items[i].key, &config->default_state.items[i].value) !=
+                SIO_OK) {
+                sio_snapshot_delta_free(&delta);
+                sio_snapshot_release(*out_snap);
+                *out_snap = NULL;
+                return SIO_ERR_OOM;
+            }
+        }
+    }
+    if (delta.upserts.count == 0) {
+        sio_snapshot_delta_free(&delta);
+        return SIO_OK;
+    }
+    const sio_snapshot_t *seeded = NULL;
+    const sio_status_t st = sio_snapshot_derive(base, &delta, next_version, &seeded, err);
+    sio_snapshot_delta_free(&delta);
+    sio_snapshot_release(*out_snap);
+    *out_snap = (st == SIO_OK) ? seeded : NULL;
+    return st;
+}
+
+sio_engine_t *sio_engine_create(
+    const sio_snapshot_t *initial_snapshot_or_null,
+    const sio_world_config_t *config_or_null,
+    sio_error_t *err) {
+    sio_error_clear(err);
+    sio_engine_t *eng = (sio_engine_t *)calloc(1, sizeof(sio_engine_t));
+    if (!eng) {
+        sio_error_set(err, SIO_ERR_OOM, "Out of memory allocating sio_engine");
+        return NULL;
+    }
+    pthread_mutex_init(&eng->evolve_mutex, NULL);
+    pthread_mutex_init(&eng->snapshot_mutex, NULL);
+    pthread_mutex_init(&eng->sinks_mutex, NULL);
+    eng->next_sink_id = 1;
+
+    eng->active_config =
+        config_or_null ? sio_world_config_clone(config_or_null) : sio_world_config_create();
+    if (!eng->active_config) {
+        sio_engine_destroy((sio_engine_t *)eng);
+        sio_error_set(err, SIO_ERR_OOM, "Out of memory cloning world config");
+        return NULL;
+    }
+
+    if (compile_world_config(eng->active_config, &eng->compiled_world, err) != SIO_OK) {
+        sio_engine_destroy((sio_engine_t *)eng);
+        return NULL;
+    }
+
+    const sio_snapshot_t *base = NULL;
+    if (initial_snapshot_or_null) {
+        base = sio_snapshot_retain(initial_snapshot_or_null);
+    } else if (sio_snapshot_create(NULL, 0, &base, err) != SIO_OK) {
+        sio_engine_destroy((sio_engine_t *)eng);
+        return NULL;
+    }
+
+    if (seed_defaults(base, eng->active_config, sio_snapshot_version(base), &eng->published_snapshot, err) != SIO_OK) {
+        sio_snapshot_release(base);
+        sio_engine_destroy((sio_engine_t *)eng);
+        return NULL;
+    }
+    sio_snapshot_release(base);
+    return (sio_engine_t *)eng;
+}
+
+sio_engine_t *sio_engine_create_from_state(
+    const sio_kv_map_t *initial_state,
+    const sio_world_config_t *config_or_null,
+    sio_error_t *err) {
+    const sio_snapshot_t *snap = NULL;
+    if (sio_snapshot_create(initial_state, 0, &snap, err) != SIO_OK) {
+        return NULL;
+    }
+    sio_engine_t *eng = sio_engine_create(snap, config_or_null, err);
+    sio_snapshot_release(snap);
+    return eng;
+}
+
+void sio_engine_destroy(sio_engine_t *engine) {
+    if (!engine) {
+        return;
+    }
+    sio_engine_t *eng = engine;
+    sio_snapshot_release(eng->published_snapshot);
+    sio_world_config_destroy(eng->active_config);
+    compiled_world_release(eng->compiled_world);
+    free(eng->sinks);
+    pthread_mutex_destroy(&eng->evolve_mutex);
+    pthread_mutex_destroy(&eng->snapshot_mutex);
+    pthread_mutex_destroy(&eng->sinks_mutex);
+    free(eng);
+}
+
+const sio_snapshot_t *sio_engine_snapshot(const sio_engine_t *engine) {
+    if (!engine) {
+        return NULL;
+    }
+    sio_engine_t *eng = as_mut_engine(engine);
+    pthread_mutex_lock(&eng->snapshot_mutex);
+    const sio_snapshot_t *snap = sio_snapshot_retain(eng->published_snapshot);
+    pthread_mutex_unlock(&eng->snapshot_mutex);
+    return snap;
+}
+
+sio_conflict_policy_t sio_engine_conflict_policy(const sio_engine_t *engine) {
+    if (!engine) {
+        return SIO_CONFLICT_VALUE_MISMATCH;
+    }
+    sio_engine_t *eng = as_mut_engine(engine);
+    pthread_mutex_lock(&eng->evolve_mutex);
+    const sio_conflict_policy_t p = eng->compiled_world->conflict_policy;
+    pthread_mutex_unlock(&eng->evolve_mutex);
+    return p;
+}
+
+size_t sio_engine_input_rule_count(const sio_engine_t *engine) {
+    if (!engine) {
+        return 0;
+    }
+    sio_engine_t *eng = as_mut_engine(engine);
+    pthread_mutex_lock(&eng->evolve_mutex);
+    const size_t c = eng->compiled_world->input_rule_count;
+    pthread_mutex_unlock(&eng->evolve_mutex);
+    return c;
+}
+
+size_t sio_engine_dependent_rule_count(const sio_engine_t *engine) {
+    if (!engine) {
+        return 0;
+    }
+    sio_engine_t *eng = as_mut_engine(engine);
+    pthread_mutex_lock(&eng->evolve_mutex);
+    const size_t c = eng->compiled_world->dependent_rule_count;
+    pthread_mutex_unlock(&eng->evolve_mutex);
+    return c;
+}
+
+sio_status_t sio_engine_get_dependent_rule_order(
+    const sio_engine_t *engine,
+    char ***out_ids,
+    size_t *out_count) {
+    if (!engine || !out_ids || !out_count) {
+        return SIO_ERR_INVALID_ARG;
+    }
+    *out_ids = NULL;
+    *out_count = 0;
+
+    sio_engine_t *eng = as_mut_engine(engine);
+    pthread_mutex_lock(&eng->evolve_mutex);
+    const size_t n = eng->compiled_world->dependent_rule_count;
+    if (n == 0) {
+        pthread_mutex_unlock(&eng->evolve_mutex);
+        return SIO_OK;
+    }
+    char **arr = (char **)calloc(n, sizeof(char *));
+    if (!arr) {
+        pthread_mutex_unlock(&eng->evolve_mutex);
+        return SIO_ERR_OOM;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        arr[i] = sio_strdup(eng->compiled_world->dependent_rules_dag[i].id);
+        if (!arr[i]) {
+            sio_free_string_array(arr, i);
+            pthread_mutex_unlock(&eng->evolve_mutex);
+            return SIO_ERR_OOM;
+        }
+    }
+    pthread_mutex_unlock(&eng->evolve_mutex);
+    *out_ids = arr;
+    *out_count = n;
+    return SIO_OK;
+}
+
+static sio_status_t commit_updated_config(
+    sio_engine_t *eng,
+    sio_world_config_t *next_cfg,
+    sio_error_t *err) {
+    sio_compiled_world_t *next_cw = NULL;
+    const sio_status_t st = compile_world_config(next_cfg, &next_cw, err);
+    if (st != SIO_OK) {
+        sio_world_config_destroy(next_cfg);
+        return st;
+    }
+    sio_world_config_destroy(eng->active_config);
+    compiled_world_release(eng->compiled_world);
+    eng->active_config = next_cfg;
+    eng->compiled_world = next_cw;
+    return SIO_OK;
+}
+
+sio_status_t sio_engine_add_input_rule(
+    sio_engine_t *engine,
+    const sio_input_rule_desc_t *desc,
+    sio_error_t *err) {
+    if (!engine) {
+        return SIO_ERR_INVALID_ARG;
+    }
+    if (g_dispatching_engine == engine) {
+        sio_error_set(err, SIO_ERR_REENTRANT, "Cannot mutate engine rules synchronously inside OutputSink");
+        return SIO_ERR_REENTRANT;
+    }
+    sio_engine_t *eng = engine;
+    pthread_mutex_lock(&eng->evolve_mutex);
+    sio_world_config_t *next_cfg = sio_world_config_clone(eng->active_config);
+    if (!next_cfg) {
+        pthread_mutex_unlock(&eng->evolve_mutex);
+        return SIO_ERR_OOM;
+    }
+    sio_status_t st = sio_world_config_add_input_rule(next_cfg, desc, err);
+    if (st != SIO_OK) {
+        sio_world_config_destroy(next_cfg);
+        pthread_mutex_unlock(&eng->evolve_mutex);
+        return st;
+    }
+    st = commit_updated_config(eng, next_cfg, err);
+    pthread_mutex_unlock(&eng->evolve_mutex);
+    return st;
+}
+
+sio_status_t sio_engine_add_dependent_rule(
+    sio_engine_t *engine,
+    const sio_dependent_rule_desc_t *desc,
+    sio_error_t *err) {
+    if (!engine) {
+        return SIO_ERR_INVALID_ARG;
+    }
+    if (g_dispatching_engine == engine) {
+        sio_error_set(err, SIO_ERR_REENTRANT, "Cannot mutate engine rules synchronously inside OutputSink");
+        return SIO_ERR_REENTRANT;
+    }
+    sio_engine_t *eng = engine;
+    pthread_mutex_lock(&eng->evolve_mutex);
+    sio_world_config_t *next_cfg = sio_world_config_clone(eng->active_config);
+    if (!next_cfg) {
+        pthread_mutex_unlock(&eng->evolve_mutex);
+        return SIO_ERR_OOM;
+    }
+    sio_status_t st = sio_world_config_add_dependent_rule(next_cfg, desc, err);
+    if (st != SIO_OK) {
+        sio_world_config_destroy(next_cfg);
+        pthread_mutex_unlock(&eng->evolve_mutex);
+        return st;
+    }
+    st = commit_updated_config(eng, next_cfg, err);
+    pthread_mutex_unlock(&eng->evolve_mutex);
+    return st;
+}
+
+sio_status_t sio_engine_add_invariant(
+    sio_engine_t *engine,
+    const sio_invariant_desc_t *desc,
+    sio_error_t *err) {
+    if (!engine) {
+        return SIO_ERR_INVALID_ARG;
+    }
+    if (g_dispatching_engine == engine) {
+        sio_error_set(err, SIO_ERR_REENTRANT, "Cannot add invariant synchronously inside OutputSink");
+        return SIO_ERR_REENTRANT;
+    }
+    sio_engine_t *eng = engine;
+    pthread_mutex_lock(&eng->evolve_mutex);
+    sio_world_config_t *next_cfg = sio_world_config_clone(eng->active_config);
+    if (!next_cfg) {
+        pthread_mutex_unlock(&eng->evolve_mutex);
+        return SIO_ERR_OOM;
+    }
+    sio_status_t st = sio_world_config_add_invariant(next_cfg, desc, err);
+    if (st != SIO_OK) {
+        sio_world_config_destroy(next_cfg);
+        pthread_mutex_unlock(&eng->evolve_mutex);
+        return st;
+    }
+    st = commit_updated_config(eng, next_cfg, err);
+    pthread_mutex_unlock(&eng->evolve_mutex);
+    return st;
+}
+
+void sio_engine_set_conflict_policy(sio_engine_t *engine, sio_conflict_policy_t policy) {
+    if (!engine || g_dispatching_engine == engine) {
+        return;
+    }
+    sio_engine_t *eng = engine;
+    pthread_mutex_lock(&eng->evolve_mutex);
+    sio_world_config_t *next_cfg = sio_world_config_clone(eng->active_config);
+    if (next_cfg) {
+        sio_world_config_set_conflict_policy(next_cfg, policy);
+        sio_error_t err = {0};
+        (void)commit_updated_config(eng, next_cfg, &err);
+    }
+    pthread_mutex_unlock(&eng->evolve_mutex);
+}
+
+sio_status_t sio_engine_remove_rule(sio_engine_t *engine, const char *rule_id, sio_error_t *err) {
+    if (!engine || !rule_id) {
+        return SIO_ERR_INVALID_ARG;
+    }
+    if (g_dispatching_engine == engine) {
+        sio_error_set(err, SIO_ERR_REENTRANT, "Cannot remove rule synchronously inside OutputSink");
+        return SIO_ERR_REENTRANT;
+    }
+    sio_engine_t *eng = engine;
+    pthread_mutex_lock(&eng->evolve_mutex);
+    sio_world_config_t *next_cfg = sio_world_config_clone(eng->active_config);
+    if (!next_cfg) {
+        pthread_mutex_unlock(&eng->evolve_mutex);
+        return SIO_ERR_OOM;
+    }
+    bool found = false;
+    for (size_t i = 0; i < next_cfg->input_rule_count;) {
+        if (strcmp(next_cfg->input_rules[i].id, rule_id) == 0) {
+            sio_owned_input_rule_free(&next_cfg->input_rules[i]);
+            if (i + 1 < next_cfg->input_rule_count) {
+                memmove(
+                    &next_cfg->input_rules[i],
+                    &next_cfg->input_rules[i + 1],
+                    (next_cfg->input_rule_count - i - 1) * sizeof(sio_owned_input_rule_t));
+            }
+            next_cfg->input_rule_count--;
+            found = true;
+        } else {
+            ++i;
+        }
+    }
+    for (size_t i = 0; i < next_cfg->dependent_rule_count;) {
+        if (strcmp(next_cfg->dependent_rules[i].id, rule_id) == 0) {
+            sio_owned_dependent_rule_free(&next_cfg->dependent_rules[i]);
+            if (i + 1 < next_cfg->dependent_rule_count) {
+                memmove(
+                    &next_cfg->dependent_rules[i],
+                    &next_cfg->dependent_rules[i + 1],
+                    (next_cfg->dependent_rule_count - i - 1) * sizeof(sio_owned_dependent_rule_t));
+            }
+            next_cfg->dependent_rule_count--;
+            found = true;
+        } else {
+            ++i;
+        }
+    }
+    if (!found) {
+        sio_world_config_destroy(next_cfg);
+        pthread_mutex_unlock(&eng->evolve_mutex);
+        sio_error_set(err, SIO_ERR_NOT_FOUND, "Unknown rule: %s", rule_id);
+        return SIO_ERR_NOT_FOUND;
+    }
+    const sio_status_t st = commit_updated_config(eng, next_cfg, err);
+    pthread_mutex_unlock(&eng->evolve_mutex);
+    return st;
+}
+
+sio_status_t sio_engine_set_rule_enabled(
+    sio_engine_t *engine,
+    const char *rule_id,
+    bool enabled,
+    sio_error_t *err) {
+    if (!engine || !rule_id) {
+        return SIO_ERR_INVALID_ARG;
+    }
+    if (g_dispatching_engine == engine) {
+        sio_error_set(err, SIO_ERR_REENTRANT, "Cannot toggle rule synchronously inside OutputSink");
+        return SIO_ERR_REENTRANT;
+    }
+    sio_engine_t *eng = engine;
+    pthread_mutex_lock(&eng->evolve_mutex);
+    sio_world_config_t *next_cfg = sio_world_config_clone(eng->active_config);
+    if (!next_cfg) {
+        pthread_mutex_unlock(&eng->evolve_mutex);
+        return SIO_ERR_OOM;
+    }
+    bool found = false;
+    for (size_t i = 0; i < next_cfg->input_rule_count; ++i) {
+        if (strcmp(next_cfg->input_rules[i].id, rule_id) == 0) {
+            next_cfg->input_rules[i].enabled = enabled;
+            found = true;
+        }
+    }
+    for (size_t i = 0; i < next_cfg->dependent_rule_count; ++i) {
+        if (strcmp(next_cfg->dependent_rules[i].id, rule_id) == 0) {
+            next_cfg->dependent_rules[i].enabled = enabled;
+            found = true;
+        }
+    }
+    if (!found) {
+        sio_world_config_destroy(next_cfg);
+        pthread_mutex_unlock(&eng->evolve_mutex);
+        sio_error_set(err, SIO_ERR_NOT_FOUND, "Unknown rule: %s", rule_id);
+        return SIO_ERR_NOT_FOUND;
+    }
+    const sio_status_t st = commit_updated_config(eng, next_cfg, err);
+    pthread_mutex_unlock(&eng->evolve_mutex);
+    return st;
+}
+
+sio_status_t sio_engine_reconfigure(
+    sio_engine_t *engine,
+    const sio_world_config_t *new_config,
+    sio_error_t *err) {
+    if (!engine || !new_config) {
+        return SIO_ERR_INVALID_ARG;
+    }
+    if (g_dispatching_engine == engine) {
+        sio_error_set(err, SIO_ERR_REENTRANT, "Cannot reconfigure engine synchronously inside OutputSink");
+        return SIO_ERR_REENTRANT;
+    }
+    sio_engine_t *eng = engine;
+    pthread_mutex_lock(&eng->evolve_mutex);
+
+    sio_world_config_t *next_cfg = sio_world_config_clone(new_config);
+    if (!next_cfg) {
+        pthread_mutex_unlock(&eng->evolve_mutex);
+        return SIO_ERR_OOM;
+    }
+    sio_compiled_world_t *next_cw = NULL;
+    sio_status_t st = compile_world_config(next_cfg, &next_cw, err);
+    if (st != SIO_OK) {
+        sio_world_config_destroy(next_cfg);
+        pthread_mutex_unlock(&eng->evolve_mutex);
+        return st;
+    }
+
+    pthread_mutex_lock(&eng->snapshot_mutex);
+    const sio_snapshot_t *cur = sio_snapshot_retain(eng->published_snapshot);
+    pthread_mutex_unlock(&eng->snapshot_mutex);
+
+    const sio_snapshot_t *seeded = NULL;
+    st = seed_defaults(cur, next_cfg, sio_snapshot_version(cur) + 1, &seeded, err);
+    sio_snapshot_release(cur);
+    if (st != SIO_OK) {
+        sio_world_config_destroy(next_cfg);
+        compiled_world_release(next_cw);
+        pthread_mutex_unlock(&eng->evolve_mutex);
+        return st;
+    }
+
+    pthread_mutex_lock(&eng->snapshot_mutex);
+    const sio_snapshot_t *old_snap = eng->published_snapshot;
+    eng->published_snapshot = seeded;
+    pthread_mutex_unlock(&eng->snapshot_mutex);
+    sio_snapshot_release(old_snap);
+
+    sio_world_config_destroy(eng->active_config);
+    compiled_world_release(eng->compiled_world);
+    eng->active_config = next_cfg;
+    eng->compiled_world = next_cw;
+
+    pthread_mutex_unlock(&eng->evolve_mutex);
+    return SIO_OK;
+}
+
+sio_status_t sio_engine_reconfigure_from_json_string(
+    sio_engine_t *engine,
+    const char *json_text,
+    const sio_rule_registry_t *registry_or_null,
+    sio_error_t *err) {
+    sio_world_config_t *cfg = NULL;
+    sio_status_t st = sio_world_config_from_json_string(json_text, registry_or_null, &cfg, err);
+    if (st != SIO_OK) {
+        return st;
+    }
+    st = sio_engine_reconfigure(engine, cfg, err);
+    sio_world_config_destroy(cfg);
+    return st;
+}
+
+uint64_t sio_engine_add_output_sink(sio_engine_t *engine, sio_output_sink_fn sink, void *user_data) {
+    if (!engine || !sink) {
+        return 0;
+    }
+    sio_engine_t *eng = engine;
+    pthread_mutex_lock(&eng->sinks_mutex);
+    if (eng->sink_count == eng->sink_capacity) {
+        const size_t new_cap = eng->sink_capacity == 0 ? 4 : eng->sink_capacity * 2;
+        sio_sink_entry_t *arr = (sio_sink_entry_t *)realloc(eng->sinks, new_cap * sizeof(sio_sink_entry_t));
+        if (!arr) {
+            pthread_mutex_unlock(&eng->sinks_mutex);
+            return 0;
+        }
+        eng->sinks = arr;
+        eng->sink_capacity = new_cap;
+    }
+    const uint64_t id = eng->next_sink_id++;
+    eng->sinks[eng->sink_count++] = (sio_sink_entry_t){id, sink, user_data};
+    pthread_mutex_unlock(&eng->sinks_mutex);
+    return id;
+}
+
+void sio_engine_remove_output_sink(sio_engine_t *engine, uint64_t sink_id) {
+    if (!engine || sink_id == 0) {
+        return;
+    }
+    sio_engine_t *eng = engine;
+    pthread_mutex_lock(&eng->sinks_mutex);
+    for (size_t i = 0; i < eng->sink_count; ++i) {
+        if (eng->sinks[i].id == sink_id) {
+            if (i + 1 < eng->sink_count) {
+                memmove(
+                    &eng->sinks[i],
+                    &eng->sinks[i + 1],
+                    (eng->sink_count - i - 1) * sizeof(sio_sink_entry_t));
+            }
+            eng->sink_count--;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&eng->sinks_mutex);
+}
+
+/* ProposalLedger for Steps 2..5 */
+typedef struct {
+    char *key;
+    char *rule_id;
+    sio_write_op_t op;
+    sio_value_t value;
+} recorded_proposal_t;
+
+typedef struct {
+    recorded_proposal_t *items;
+    size_t count;
+    size_t capacity;
+} proposal_ledger_t;
+
+static void ledger_free(proposal_ledger_t *l) {
+    for (size_t i = 0; i < l->count; ++i) {
+        free(l->items[i].key);
+        free(l->items[i].rule_id);
+        sio_value_free(&l->items[i].value);
+    }
+    free(l->items);
+    memset(l, 0, sizeof(*l));
+}
+
+static sio_status_t ledger_push(
+    proposal_ledger_t *l,
+    const char *key,
+    const char *rule_id,
+    sio_write_op_t op,
+    const sio_value_t *value) {
+    if (l->count == l->capacity) {
+        const size_t new_cap = l->capacity == 0 ? 16 : l->capacity * 2;
+        recorded_proposal_t *arr =
+            (recorded_proposal_t *)realloc(l->items, new_cap * sizeof(recorded_proposal_t));
+        if (!arr) {
+            return SIO_ERR_OOM;
+        }
+        l->items = arr;
+        l->capacity = new_cap;
+    }
+    recorded_proposal_t *rec = &l->items[l->count];
+    rec->key = sio_strdup(key);
+    rec->rule_id = sio_strdup(rule_id);
+    rec->op = op;
+    if (!rec->key || !rec->rule_id || sio_value_copy(&rec->value, value) != SIO_OK) {
+        free(rec->key);
+        free(rec->rule_id);
+        return SIO_ERR_OOM;
+    }
+    l->count++;
+    return SIO_OK;
+}
+
+static sio_status_t push_conflict(
+    sio_evolution_result_t *res,
+    const char *key,
+    const recorded_proposal_t *prev,
+    const char *rule_id,
+    sio_write_op_t op,
+    const sio_value_t *value) {
+    sio_rule_conflict_t *arr = (sio_rule_conflict_t *)realloc(
+        res->conflicts, (res->conflict_count + 1) * sizeof(sio_rule_conflict_t));
+    if (!arr) {
+        return SIO_ERR_OOM;
+    }
+    res->conflicts = arr;
+    sio_rule_conflict_t *c = &res->conflicts[res->conflict_count];
+    memset(c, 0, sizeof(*c));
+    c->key = sio_strdup(key);
+    c->first_rule_id = sio_strdup(prev->rule_id);
+    c->first_is_erase = (prev->op == SIO_WRITE_ERASE);
+    sio_value_copy(&c->first_value, &prev->value);
+    c->second_rule_id = sio_strdup(rule_id);
+    c->second_is_erase = (op == SIO_WRITE_ERASE);
+    sio_value_copy(&c->second_value, value);
+
+    char b1[64], b2[64];
+    if (c->first_is_erase) {
+        snprintf(b1, sizeof(b1), "<erase>");
+    } else {
+        sio_value_format(&prev->value, b1, sizeof(b1));
+    }
+    if (c->second_is_erase) {
+        snprintf(b2, sizeof(b2), "<erase>");
+    } else {
+        sio_value_format(value, b2, sizeof(b2));
+    }
+    char msg[256];
+    snprintf(
+        msg,
+        sizeof(msg),
+        "Conflict on key '%s': rule '%s' proposed %s, rule '%s' proposed %s",
+        key,
+        prev->rule_id,
+        b1,
+        rule_id,
+        b2);
+    c->message = sio_strdup(msg);
+    res->conflict_count++;
+    return SIO_OK;
+}
+
+static sio_status_t append_output(
+    sio_output_t **arr,
+    size_t *count,
+    size_t *cap,
+    const sio_output_t *item) {
+    if (*count == *cap) {
+        const size_t new_cap = *cap == 0 ? 4 : (*cap) * 2;
+        sio_output_t *next = (sio_output_t *)realloc(*arr, new_cap * sizeof(sio_output_t));
+        if (!next) {
+            return SIO_ERR_OOM;
+        }
+        *arr = next;
+        *cap = new_cap;
+    }
+    const sio_status_t st = sio_output_copy(&(*arr)[*count], item);
+    if (st != SIO_OK) {
+        return st;
+    }
+    (*count)++;
+    return SIO_OK;
+}
+
+static sio_status_t run_evolution_step(
+    const sio_snapshot_t *current,
+    const sio_compiled_world_t *world,
+    const sio_input_t *input,
+    sio_evolution_result_t *res) {
+    memset(res, 0, sizeof(*res));
+    res->snapshot = sio_snapshot_retain(current);
+
+    if (!input || !input->type || input->type[0] == '\0') {
+        sio_error_set(&res->error, SIO_ERR_INVALID_ARG, "WorldInput type cannot be empty");
+        return SIO_ERR_INVALID_ARG;
+    }
+
+    const uint64_t candidate_version = sio_snapshot_version(current) + 1;
+
+    proposal_ledger_t ledger = {0};
+    sio_str_set_t conflicted_keys;
+    sio_kv_map_t staged_upserts;
+    sio_str_set_t staged_removals;
+    sio_str_set_t dirty_keys;
+    sio_str_list_t triggered_list;
+    sio_output_t *staged_outputs = NULL;
+    size_t staged_output_count = 0;
+    size_t staged_output_cap = 0;
+    sio_proposal_t prop;
+    sio_proposal_init(&prop);
+
+    sio_str_set_init(&conflicted_keys);
+    sio_kv_map_init(&staged_upserts);
+    sio_str_set_init(&staged_removals);
+    sio_str_set_init(&dirty_keys);
+    sio_str_list_init(&triggered_list);
+
+    sio_status_t final_status = SIO_OK;
+
+    /* Helper macro/block style cleanup via goto abort_step */
+    #define ABORT_STEP(code_val, ...)                                   \
+        do {                                                            \
+            sio_error_set(&res->error, (code_val), __VA_ARGS__);        \
+            final_status = (code_val);                                  \
+            goto cleanup;                                               \
+        } while (0)
+
+    /* Process proposal helper inline loop */
+    #define PROCESS_PROPOSAL(rule_id_str, prop_ptr, is_dep_bool, decl_writes_ptr)                      \
+        do {                                                                                           \
+            if ((prop_ptr)->failed) {                                                                  \
+                ABORT_STEP(                                                                            \
+                    SIO_ERR_RULE_FAILED,                                                               \
+                    "Rule '%s' failed: %s",                                                            \
+                    (rule_id_str),                                                                     \
+                    (prop_ptr)->failure_reason ? (prop_ptr)->failure_reason : "rejected");             \
+            }                                                                                          \
+            for (size_t wi = 0; wi < (prop_ptr)->write_count; ++wi) {                                  \
+                const sio_proposed_write_t *w = &(prop_ptr)->writes[wi];                               \
+                if ((is_dep_bool) || (decl_writes_ptr)->count > 0) {                                   \
+                    if (!sio_str_set_contains((decl_writes_ptr), w->key)) {                            \
+                        ABORT_STEP(                                                                    \
+                            SIO_ERR_UNDECLARED_WRITE,                                                  \
+                            "Rule '%s' attempted undeclared write to key '%s'",                        \
+                            (rule_id_str),                                                             \
+                            w->key);                                                                   \
+                    }                                                                                  \
+                }                                                                                      \
+                bool conflicted_now = false;                                                           \
+                for (size_t li = 0; li < ledger.count; ++li) {                                         \
+                    const recorded_proposal_t *prev = &ledger.items[li];                                \
+                    if (strcmp(prev->key, w->key) != 0 || strcmp(prev->rule_id, (rule_id_str)) == 0) { \
+                        continue;                                                                      \
+                    }                                                                                  \
+                    const bool same_eff =                                                              \
+                        (prev->op == w->op) &&                                                         \
+                        (w->op == SIO_WRITE_ERASE || sio_value_equals(&prev->value, &w->value));        \
+                if (!same_eff || world->conflict_policy == SIO_CONFLICT_SINGLE_WRITER) {           \
+                    if (push_conflict(res, w->key, prev, (rule_id_str), w->op, &w->value) != SIO_OK || \
+                        sio_str_set_add(&conflicted_keys, w->key) != SIO_OK) {                         \
+                        ABORT_STEP(SIO_ERR_OOM, "Out of memory recording conflict");                    \
+                    }                                                                                  \
+                    conflicted_now = true;                                                             \
+                }                                                                                      \
+            }                                                                                          \
+            if (ledger_push(&ledger, w->key, (rule_id_str), w->op, &w->value) != SIO_OK) {             \
+                ABORT_STEP(SIO_ERR_OOM, "Out of memory recording proposal");                            \
+            }                                                                                          \
+            if (!conflicted_now && !sio_str_set_contains(&conflicted_keys, w->key)) {                  \
+                const sio_value_t *base_v = sio_snapshot_find(current, w->key);                        \
+                if (w->op == SIO_WRITE_SET) {                                                          \
+                    sio_str_set_remove(&staged_removals, w->key);                                      \
+                    if (sio_kv_map_set(&staged_upserts, w->key, &w->value) != SIO_OK) {                \
+                        ABORT_STEP(SIO_ERR_OOM, "Out of memory staging write");                        \
+                    }                                                                                  \
+                    if (!base_v || !sio_value_equals(base_v, &w->value)) {                             \
+                        if (sio_str_set_add(&dirty_keys, w->key) != SIO_OK) {                          \
+                            ABORT_STEP(SIO_ERR_OOM, "Out of memory marking dirty key");                \
+                        }                                                                              \
+                    } else {                                                                           \
+                        sio_str_set_remove(&dirty_keys, w->key);                                       \
+                    }                                                                                  \
+                } else {                                                                               \
+                    sio_kv_map_erase(&staged_upserts, w->key);                                         \
+                    if (sio_str_set_add(&staged_removals, w->key) != SIO_OK) {                         \
+                        ABORT_STEP(SIO_ERR_OOM, "Out of memory staging removal");                      \
+                    }                                                                                  \
+                    if (base_v) {                                                                      \
+                        if (sio_str_set_add(&dirty_keys, w->key) != SIO_OK) {                          \
+                            ABORT_STEP(SIO_ERR_OOM, "Out of memory marking dirty key");                \
+                        }                                                                              \
+                    } else {                                                                           \
+                        sio_str_set_remove(&dirty_keys, w->key);                                       \
+                    }                                                                                  \
+                }                                                                                      \
+            }                                                                                      \
+            }                                                                                          \
+            for (size_t oi = 0; oi < (prop_ptr)->output_count; ++oi) {                                 \
+                sio_output_t tmp;                                                                      \
+                if (sio_output_init(                                                                   \
+                        &tmp,                                                                          \
+                        (prop_ptr)->outputs[oi].type,                                                  \
+                        &(prop_ptr)->outputs[oi].payload,                                              \
+                        candidate_version,                                                             \
+                        (rule_id_str)) != SIO_OK) {                                                    \
+                    ABORT_STEP(SIO_ERR_OOM, "Out of memory creating output");                          \
+                }                                                                                      \
+                const sio_status_t ost =                                                               \
+                    append_output(&staged_outputs, &staged_output_count, &staged_output_cap, &tmp);    \
+                sio_output_free(&tmp);                                                                 \
+                if (ost != SIO_OK) {                                                                   \
+                    ABORT_STEP(SIO_ERR_OOM, "Out of memory staging output");                           \
+                }                                                                                      \
+            }                                                                                          \
+        } while (0)
+
+    /* Step 1-3: Evaluate applicable input rules against S_current */
+    const sio_snapshot_view_t base_view = {current, NULL, NULL, NULL};
+    for (size_t i = 0; i < world->input_rule_count; ++i) {
+        const sio_owned_input_rule_t *rule = &world->input_rules[i];
+        if (!rule->enabled) {
+            continue;
+        }
+        bool matched = false;
+        for (size_t ti = 0; ti < rule->trigger_inputs.count; ++ti) {
+            const char *trig = rule->trigger_inputs.items[ti];
+            if (strcmp(trig, "*") == 0 || strcmp(trig, input->type) == 0) {
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) {
+            continue;
+        }
+        if (sio_str_list_push(&triggered_list, rule->id) != SIO_OK) {
+            ABORT_STEP(SIO_ERR_OOM, "Out of memory recording triggered rule");
+        }
+        sio_proposal_init(&prop);
+        rule->evaluate(&base_view, input, &prop, rule->user_data);
+        PROCESS_PROPOSAL(rule->id, &prop, false, &rule->writes);
+        sio_proposal_free(&prop);
+    }
+
+    /* Step 4: Propagate dependent changes incrementally along topological DAG */
+    for (size_t i = 0; i < world->dependent_rule_count; ++i) {
+        const sio_owned_dependent_rule_t *dep = &world->dependent_rules_dag[i];
+        if (!dep->enabled) {
+            continue;
+        }
+        bool triggered = false;
+        for (size_t di = 0; di < dep->depends_on.count; ++di) {
+            const char *dkey = dep->depends_on.items[di];
+            if (sio_str_set_contains(&dirty_keys, dkey) && !sio_str_set_contains(&conflicted_keys, dkey)) {
+                triggered = true;
+                break;
+            }
+        }
+        if (!triggered) {
+            continue;
+        }
+        if (sio_str_list_push(&triggered_list, dep->id) != SIO_OK) {
+            ABORT_STEP(SIO_ERR_OOM, "Out of memory recording triggered dependent rule");
+        }
+        const sio_snapshot_view_t working_view = {current, &staged_upserts, &staged_removals, &dirty_keys};
+        sio_proposal_init(&prop);
+        dep->evaluate(&working_view, &prop, dep->user_data);
+        PROCESS_PROPOSAL(dep->id, &prop, true, &dep->writes);
+        sio_proposal_free(&prop);
+    }
+
+    /* Step 5: Detect conflicts and check invariants */
+    if (res->conflict_count > 0) {
+        ABORT_STEP(SIO_ERR_CONFLICT, "%s", res->conflicts[0].message ? res->conflicts[0].message : "Write conflict");
+    }
+
+    const sio_snapshot_view_t candidate_view = {current, &staged_upserts, &staged_removals, &dirty_keys};
+    for (size_t i = 0; i < world->invariant_count; ++i) {
+        const sio_owned_invariant_t *inv = &world->invariants[i];
+        char err_buf[192] = {0};
+        if (!inv->check(&candidate_view, err_buf, sizeof(err_buf), inv->user_data)) {
+            ABORT_STEP(
+                SIO_ERR_INVARIANT_FAILED,
+                "Invariant '%s' violated: %s",
+                inv->id,
+                err_buf[0] ? err_buf : "failed");
+        }
+    }
+
+    /* Step 6: Produce consistent S_next */
+    sio_snapshot_delta_t delta;
+    sio_snapshot_delta_init(&delta);
+    sio_str_set_t changed_set;
+    sio_str_set_init(&changed_set);
+
+    for (size_t i = 0; i < staged_upserts.count; ++i) {
+        const char *k = staged_upserts.items[i].key;
+        const sio_value_t *v = &staged_upserts.items[i].value;
+        const sio_value_t *prev = sio_snapshot_find(current, k);
+        if (!prev || !sio_value_equals(prev, v)) {
+            if (sio_kv_map_set(&delta.upserts, k, v) != SIO_OK ||
+                sio_str_set_add(&changed_set, k) != SIO_OK) {
+                sio_snapshot_delta_free(&delta);
+                sio_str_set_free(&changed_set);
+                ABORT_STEP(SIO_ERR_OOM, "Out of memory building snapshot delta");
+            }
+        }
+    }
+    if (staged_removals.count > 0) {
+        delta.removals = (char **)calloc(staged_removals.count, sizeof(char *));
+        if (!delta.removals) {
+            sio_snapshot_delta_free(&delta);
+            sio_str_set_free(&changed_set);
+            ABORT_STEP(SIO_ERR_OOM, "Out of memory allocating removal array");
+        }
+        for (size_t i = 0; i < staged_removals.count; ++i) {
+            const char *k = staged_removals.items[i];
+            if (sio_snapshot_contains(current, k)) {
+                delta.removals[delta.removal_count] = sio_strdup(k);
+                if (!delta.removals[delta.removal_count] ||
+                    sio_str_set_add(&changed_set, k) != SIO_OK) {
+                    sio_snapshot_delta_free(&delta);
+                    sio_str_set_free(&changed_set);
+                    ABORT_STEP(SIO_ERR_OOM, "Out of memory recording removal key");
+                }
+                delta.removal_count++;
+            }
+        }
+    }
+
+    const sio_snapshot_t *next_snap = NULL;
+    sio_error_t derive_err = {0};
+    if (sio_snapshot_derive(current, &delta, candidate_version, &next_snap, &derive_err) != SIO_OK) {
+        sio_snapshot_delta_free(&delta);
+        sio_str_set_free(&changed_set);
+        ABORT_STEP(SIO_ERR_OOM, "Failed deriving next snapshot");
+    }
+    sio_snapshot_delta_free(&delta);
+
+    sio_snapshot_release(res->snapshot);
+    res->snapshot = next_snap;
+    res->outputs = staged_outputs;
+    res->output_count = staged_output_count;
+    staged_outputs = NULL;
+    staged_output_count = 0;
+
+    res->changed_keys = changed_set.items;
+    res->changed_count = changed_set.count;
+    changed_set.items = NULL;
+    changed_set.count = 0;
+    changed_set.capacity = 0;
+    sio_str_set_free(&changed_set);
+
+    res->committed = true;
+
+cleanup:
+    #undef PROCESS_PROPOSAL
+    #undef ABORT_STEP
+    sio_proposal_free(&prop);
+    res->triggered_rules = triggered_list.items;
+    res->triggered_count = triggered_list.count;
+    triggered_list.items = NULL;
+    triggered_list.count = 0;
+    triggered_list.capacity = 0;
+
+    for (size_t i = 0; i < staged_output_count; ++i) {
+        sio_output_free(&staged_outputs[i]);
+    }
+    free(staged_outputs);
+    ledger_free(&ledger);
+    sio_str_set_free(&conflicted_keys);
+    sio_kv_map_free(&staged_upserts);
+    sio_str_set_free(&staged_removals);
+    sio_str_set_free(&dirty_keys);
+    sio_str_list_free(&triggered_list);
+    return final_status;
+}
+
+sio_status_t sio_engine_evolve(
+    sio_engine_t *engine,
+    const sio_input_t *input,
+    sio_evolution_result_t *out_result) {
+    if (!engine || !out_result) {
+        return SIO_ERR_INVALID_ARG;
+    }
+    if (g_dispatching_engine == engine) {
+        memset(out_result, 0, sizeof(*out_result));
+        out_result->snapshot = sio_engine_snapshot(engine);
+        sio_error_set(
+            &out_result->error,
+            SIO_ERR_REENTRANT,
+            "Re-entrant sio_engine_evolve() from OutputSink is forbidden; enqueue next input asynchronously");
+        return SIO_ERR_REENTRANT;
+    }
+
+    sio_engine_t *eng = engine;
+    pthread_mutex_lock(&eng->evolve_mutex);
+
+    pthread_mutex_lock(&eng->snapshot_mutex);
+    const sio_snapshot_t *current = sio_snapshot_retain(eng->published_snapshot);
+    pthread_mutex_unlock(&eng->snapshot_mutex);
+
+    sio_compiled_world_t *world = compiled_world_retain(eng->compiled_world);
+    const sio_status_t st = run_evolution_step(current, world, input, out_result);
+    compiled_world_release(world);
+
+    if (!out_result->committed) {
+        sio_snapshot_release(current);
+        pthread_mutex_unlock(&eng->evolve_mutex);
+        return st;
+    }
+
+    /* Pre-copy sinks before Step 7 commit so sink-allocation OOM rolls back cleanly. */
+    pthread_mutex_lock(&eng->sinks_mutex);
+    const size_t scount = eng->sink_count;
+    sio_sink_entry_t *sinks_copy = NULL;
+    if (scount > 0 && out_result->output_count > 0) {
+        sinks_copy = (sio_sink_entry_t *)malloc(scount * sizeof(sio_sink_entry_t));
+        if (!sinks_copy) {
+            pthread_mutex_unlock(&eng->sinks_mutex);
+            sio_evolution_result_free(out_result);
+            out_result->snapshot = current;
+            sio_error_set(&out_result->error, SIO_ERR_OOM, "Out of memory copying output sinks");
+            pthread_mutex_unlock(&eng->evolve_mutex);
+            return SIO_ERR_OOM;
+        }
+        memcpy(sinks_copy, eng->sinks, scount * sizeof(sio_sink_entry_t));
+    }
+    pthread_mutex_unlock(&eng->sinks_mutex);
+    sio_snapshot_release(current);
+
+    /* Step 7: Atomically publish new snapshot */
+    pthread_mutex_lock(&eng->snapshot_mutex);
+    const sio_snapshot_t *old_snap = eng->published_snapshot;
+    eng->published_snapshot = sio_snapshot_retain(out_result->snapshot);
+    pthread_mutex_unlock(&eng->snapshot_mutex);
+    sio_snapshot_release(old_snap);
+
+    /* Step 8: Publish outputs strictly after snapshot commit with re-entrancy guard */
+    if (sinks_copy) {
+        const sio_engine_t *prev_dispatching = g_dispatching_engine;
+        g_dispatching_engine = engine;
+        for (size_t oi = 0; oi < out_result->output_count; ++oi) {
+            for (size_t si = 0; si < scount; ++si) {
+                sinks_copy[si].sink(&out_result->outputs[oi], sinks_copy[si].user_data);
+            }
+        }
+        g_dispatching_engine = prev_dispatching;
+        free(sinks_copy);
+    }
+
+    pthread_mutex_unlock(&eng->evolve_mutex);
+    return SIO_OK;
+}
+
+void sio_evolution_result_free(sio_evolution_result_t *res) {
+    if (!res) {
+        return;
+    }
+    sio_snapshot_release(res->snapshot);
+    for (size_t i = 0; i < res->output_count; ++i) {
+        sio_output_free(&res->outputs[i]);
+    }
+    free(res->outputs);
+    sio_free_string_array(res->triggered_rules, res->triggered_count);
+    sio_free_string_array(res->changed_keys, res->changed_count);
+    for (size_t i = 0; i < res->conflict_count; ++i) {
+        free(res->conflicts[i].key);
+        free(res->conflicts[i].first_rule_id);
+        sio_value_free(&res->conflicts[i].first_value);
+        free(res->conflicts[i].second_rule_id);
+        sio_value_free(&res->conflicts[i].second_value);
+        free(res->conflicts[i].message);
+    }
+    free(res->conflicts);
+    memset(res, 0, sizeof(*res));
+}
+
+sio_status_t sio_engine_replay(
+    const sio_engine_t *engine,
+    const sio_snapshot_t *initial_snapshot,
+    const sio_input_t *inputs,
+    size_t input_count,
+    sio_replay_result_t *out_result) {
+    if (!engine || !initial_snapshot || !out_result || (input_count > 0 && !inputs)) {
+        return SIO_ERR_INVALID_ARG;
+    }
+    memset(out_result, 0, sizeof(*out_result));
+
+    sio_engine_t *eng = as_mut_engine(engine);
+    pthread_mutex_lock(&eng->evolve_mutex);
+    sio_compiled_world_t *world = compiled_world_retain(eng->compiled_world);
+    pthread_mutex_unlock(&eng->evolve_mutex);
+
+    out_result->all_committed = true;
+    out_result->initial_snapshot = sio_snapshot_retain(initial_snapshot);
+
+    if (input_count > 0) {
+        out_result->steps = (sio_replay_step_t *)calloc(input_count, sizeof(sio_replay_step_t));
+        if (!out_result->steps) {
+            compiled_world_release(world);
+            sio_replay_result_free(out_result);
+            return SIO_ERR_OOM;
+        }
+    }
+
+    const sio_snapshot_t *cursor = sio_snapshot_retain(initial_snapshot);
+    size_t all_out_cap = 0;
+
+    for (size_t i = 0; i < input_count; ++i) {
+        sio_replay_step_t *step = &out_result->steps[out_result->step_count];
+        step->step_index = i;
+        if (sio_input_copy(&step->input, &inputs[i]) != SIO_OK) {
+            sio_snapshot_release(cursor);
+            compiled_world_release(world);
+            sio_replay_result_free(out_result);
+            return SIO_ERR_OOM;
+        }
+        (void)run_evolution_step(cursor, world, &inputs[i], &step->result);
+        out_result->step_count++;
+
+        if (step->result.committed) {
+            sio_snapshot_release(cursor);
+            cursor = sio_snapshot_retain(step->result.snapshot);
+            for (size_t oi = 0; oi < step->result.output_count; ++oi) {
+                if (append_output(
+                        &out_result->all_outputs, &out_result->output_count, &all_out_cap, &step->result.outputs[oi]) !=
+                    SIO_OK) {
+                    sio_snapshot_release(cursor);
+                    compiled_world_release(world);
+                    sio_replay_result_free(out_result);
+                    return SIO_ERR_OOM;
+                }
+            }
+        } else {
+            out_result->all_committed = false;
+        }
+    }
+
+    out_result->final_snapshot = cursor;
+    compiled_world_release(world);
+    return SIO_OK;
+}
+
+sio_status_t sio_engine_replay_tape(
+    const sio_engine_t *engine,
+    const sio_replay_tape_t *tape,
+    sio_replay_result_t *out_result) {
+    if (!tape) {
+        return SIO_ERR_INVALID_ARG;
+    }
+    return sio_engine_replay(engine, tape->initial_snapshot, tape->inputs, tape->input_count, out_result);
+}
+
+void sio_replay_result_free(sio_replay_result_t *res) {
+    if (!res) {
+        return;
+    }
+    sio_snapshot_release(res->initial_snapshot);
+    sio_snapshot_release(res->final_snapshot);
+    for (size_t i = 0; i < res->step_count; ++i) {
+        sio_input_free(&res->steps[i].input);
+        sio_evolution_result_free(&res->steps[i].result);
+    }
+    free(res->steps);
+    for (size_t i = 0; i < res->output_count; ++i) {
+        sio_output_free(&res->all_outputs[i]);
+    }
+    free(res->all_outputs);
+    memset(res, 0, sizeof(*res));
+}
