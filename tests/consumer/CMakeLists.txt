@@ -9,6 +9,11 @@ find_package(sio CONFIG REQUIRED)
 
 add_executable(sio_consumer main.c)
 target_link_libraries(sio_consumer PRIVATE sio::sio)
+
+add_executable(sio_consumer_persist persist_main.c)
+target_link_libraries(sio_consumer_persist PRIVATE sio::persist)
+
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(sio_consumer PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    target_compile_options(sio_consumer_persist PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()

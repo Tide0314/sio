@@ -194,7 +194,7 @@ int main(int argc, char **argv) {
         return 2;
     }
     sio_error_t err = {0};
-    printf("SIO v0.5 microbenchmark (%s, single-threaded)\n", quick ? "quick" : "full");
+    printf("SIO v0.6 microbenchmark (%s, single-threaded)\n", quick ? "quick" : "full");
     bench_snapshot_lookup(quick ? 5000U : 20000U, quick ? 100000U : 500000U, &err);
     bench_evolve(quick ? 20000U : 100000U, &err);
     bench_serialization(quick ? 1000U : 5000U, quick ? 50U : 200U, &err);

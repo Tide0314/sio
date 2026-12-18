@@ -76,6 +76,7 @@ jobs:
           cmake -S tests/consumer -B consumer-build -DCMAKE_PREFIX_PATH="$PWD/_install"
           cmake --build consumer-build
           ./consumer-build/sio_consumer
+          ./consumer-build/sio_consumer_persist
 
       - name: Build and run microbenchmarks (quick)
         if: matrix.name == 'gcc-release'

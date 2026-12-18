@@ -1,4 +1,4 @@
-# SIO Architecture Documentation (Pure C11 v0.5)
+# SIO Architecture Documentation (Pure C11 v0.6)
 
 ## 1. Fundamental Model
 
@@ -58,11 +58,11 @@ For each `sio_engine_evolve(engine, input, &result)`:
    - Registered `sio_invariant_check_fn` predicates validate the candidate `S_next` view.
 6. **Produce consistent `S_next`**: Build minimal `sio_snapshot_delta_t` and derive `S_next` (`version + 1`).
 7. **Atomically publish `S_next`**: Swap `published_snapshot` under `snapshot_mutex` and release the superseded reference.
-8. **Publish `sio_output_t`s**: Retained sink subscriptions are invoked strictly **after** Step 7 and outside `evolve_mutex`. Output-producing commits receive a ticket under `evolve_mutex` (matching commit order); dispatch is serialized in ticket order while later evolutions may evaluate/commit concurrently. Sinks observe the currently published snapshot, which may be newer than their output's `snapshot_version` under concurrent evolution. A no-output/no-sink evolution returns without waiting for an unrelated slow dispatch. Read-only queries and `replay()` use a separate short-lived config lock and remain callable from callbacks.
+8. **Publish `sio_output_t`s**: Retained sink subscriptions are invoked strictly **after** Step 7 while `evolve_mutex` is still held. The transition, its commit and its sink dispatch therefore remain one serialized unit: a sink observes exactly the snapshot its output belongs to and no later evolution/reconfiguration can interleave. Read-only queries and `replay()` use a separate short-lived config lock and remain callable from callbacks.
 
 The `_Thread_local` activity guard now covers the entire evolution (rule/invariant evaluation through sink dispatch). Synchronous `sio_engine_evolve()` / config mutation / `reconfigure()` re-entry from any callback — including nested A→sink→B→sink→A or a rule calling back into its own engine — fails fast with `SIO_ERR_REENTRANT` rather than deadlocking. Removing a sink is synchronous with respect to an in-flight callback on another thread; a sink may remove itself from its own callback, after which no later output in that dispatch reaches it.
 
-`sio_engine_reconfigure()` clones and validates (including cycle detection) the candidate config/DAG before acquiring `evolve_mutex`; only seeding/publication of the already-validated candidate is serialized. Snapshot and active compiled world are published together under `snapshot_mutex → config_mutex`. Rule add/remove/enable and conflict-policy edits use an optimistic `config_generation` check: they clone and compile without `evolve_mutex`, then install only if no other edit/reconfigure won (retrying up to 64 times, else `SIO_ERR_CONFLICT`). This keeps expensive config compilation off the evolution hot path while preserving atomic config visibility.
+`sio_engine_reconfigure()` clones and validates (including cycle detection) the candidate config/DAG before acquiring `evolve_mutex`; only seeding/publication of the already-validated candidate is serialized. Snapshot and active compiled world are published together under `snapshot_mutex → config_mutex`. Direct rule add/remove/enable and conflict-policy edits stay intentionally simple: they clone/compile/install under `evolve_mutex` with no generation counter or retry loop. No callbacks run during a config edit.
 
 If any step in 2–6 fails (including allocation failure inside `sio_proposal_*`), `published_snapshot` stays unchanged and zero outputs are published.
 
@@ -85,7 +85,12 @@ If any step in 2–6 fails (including allocation failure inside `sio_proposal_*`
 - The init adjacency matrix is stored as 64 `uint64_t` bitmask rows (stack footprint reduced from ~5.8 KB to ~2.2 KB). `run_static_step` itself uses <0.5 KB; its staging arrays (~16 KB) live in a workspace. `sio_static_world_evolve()` places that workspace on the caller's stack for convenience; `sio_static_world_evolve_with_scratch()` accepts a caller-owned, suitably aligned buffer from `sio_static_world_scratch_size()` for small-stack targets. `sio_static_world_replay()` still uses a stack workspace (~20 KB peak) at default limits.
 - **Snapshot lifetime**: only two committed generations are retained. A borrowed snapshot pointer from generation N remains valid through generation N+1 and is overwritten by generation N+2; callers who need to keep it longer must copy it. This is the explicit zero-malloc trade-off in [include/sio/static_world.h](../include/sio/static_world.h).
 
-### 2.6 Crash-Safe Checkpoint & WAL Recovery (`include/sio/persist.h`, `src/persist.c`)
+### 2.6 Optional Persistence Adapter: Crash-Safe Checkpoint & WAL Recovery (`include/sio/persist.h`, `src/persist.c`)
+
+WAL, checkpoints and recovery are built as the separate `sio::persist` target;
+the core `sio::sio` target does not compile `src/persist.c`. Applications that
+need durability link `sio::sio sio::persist` explicitly. All checkpoint/recovery
+contracts below apply to that adapter.
 
 - **Atomic Snapshot Checkpoints**: Writes CRC32-framed `SIOC` records to a unique `mkstemp` temp file, `fsync()`s the file, atomically replaces `<path>` (`rename()` on POSIX, `MoveFileExA(REPLACE_EXISTING|WRITE_THROUGH)` on Windows), and propagates `fsync()` failures of the parent directory. `sio_persist_save_checkpoint(path, snap, wal)` additionally stores the WAL generation id and last reflected sequence (the watermark). `sio_persist_save_engine_checkpoint(path, engine, wal)` stores `sio_engine_config_digest(engine)` as well; recovery computes the supplied config's digest and fails with `SIO_ERR_CONFIG_MISMATCH` on drift before opening the WAL. The digest covers compiled policy, defaults, rule ids/enabled flags/triggers/declared writes/dependencies, invariant ids, and optional `sio_user_data_digest_fn` results. Declarative JSON rules/invariants supply built-in semantic digests (actions, conditions, emits, thresholds); custom C callbacks with opaque `user_data` must supply their own digest hook or external plugin hash.
 - **Durable facade**: `sio_durable_world_t` owns a recovered engine plus opened WAL and serializes `evolve`, checkpoint and checkpoint+rotate under one mutex. This removes the manual single-writer orchestration risk for applications using the facade; raw `sio_persist_save_engine_checkpoint`/WAL calls remain single-writer by contract. If a WAL append fails after an in-memory commit, the facade is poisoned and the caller must reopen from checkpoint+WAL.
@@ -96,9 +101,9 @@ If any step in 2–6 fails (including allocation failure inside `sio_proposal_*`
 
 ---
 
-## 3. Important Assumptions and Trade-offs (C11 v0.5)
+## 3. Important Assumptions and Trade-offs (C11 v0.6)
 
-| Topic | Decision in C11 v0.5 | Trade-off / Rationale |
+| Topic | Decision in C11 v0.6 | Trade-off / Rationale |
 |---|---|---|
 | Dynamic vs static schema | String-keyed sharded maps + `cJSON` | Maximizes v0.1 flexibility (dynamic config, arbitrary replay tapes); for hard real-time embedded targets (e.g., 1ms MCU/V4 loops), keys can be replaced by compile-time enum IDs + double-buffered flat `struct` snapshots with zero `malloc`. |
 | Number precision in JSON | v2 persisted scalars use typed i64/f64 envelopes | Exact int64, double bits, ±0 and NaN payloads round-trip; plain JSON numbers remain convenient for config authoring. cJSON's number printer is only used for config/interchange, never for persisted SIO values. |
@@ -106,11 +111,12 @@ If any step in 2–6 fails (including allocation failure inside `sio_proposal_*`
 | Memory ownership | Explicit `*_free` / `*_destroy` / `sio_snapshot_release`; owned `user_data` requires clone+destroy pair | 27 test suites, including deterministic randomized property tests, concurrent sink churn, concurrent config edits, WAL header corruption and durable facade recovery, run in CI under AddressSanitizer + LeakSanitizer + UndefinedBehaviorSanitizer and ThreadSanitizer. Hooks that are not paired are rejected; borrowed pointers are never destroyed by SIO. |
 | Robustness validation | Deterministic randomized round-trip properties + libFuzzer parser/config harness | CI runs a 20k-input persistent-ASan/UBSan fuzz smoke against checked-in seeds, complementing example-driven unit tests. |
 | Performance observability | Optional `sio_bench` microbenchmark (lookup, evolve, serialize, parse) | CI runs quick mode on gcc-release as a reproducible smoke; benchmark numbers are informational, not hard CI thresholds. |
+| Core/adapter boundary | `sio::sio` is the transition kernel; WAL/checkpoint/durable facade live in separate `sio::persist` target | Persistence is opt-in at link time and cannot pull WAL/fsync/cJSON durability code into core-only consumers. |
 | Conflict & cycle policy | Fail-fast atomic abort + static cycle rejection | Preserves pure determinism; temporal feedback loops cross physical time via subsequent `sio_input_t` stimuli. |
 
 ---
 
-## 4. Dynamic Plugin Loading Path (Future v0.5+)
+## 4. Dynamic Plugin Loading Path (Future v0.6+)
 
 Because rules in C11 SIO are already pure C function pointers with explicit `void *user_data` and `clone`/`destroy` hooks (no C++ ABI or exceptions!), Linux `.so` dynamic plugin loading is actually **much simpler** than in C++:
 
