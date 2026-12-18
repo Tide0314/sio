@@ -664,142 +664,6 @@ size_t sio_engine_dependent_rule_count(const sio_engine_t *engine) {
     return c;
 }
 
-static void cfg_digest_bytes(uint64_t *h1, uint64_t *h2, const void *data, size_t len) {
-    const uint8_t *bytes = (const uint8_t *)data;
-    for (size_t i = 0; i < len; ++i) {
-        *h1 ^= bytes[i];
-        *h1 *= 1099511628211ULL;
-        *h2 ^= (uint64_t)(uint8_t)(bytes[i] ^ 0xA5U);
-        *h2 *= 1099511628211ULL;
-    }
-}
-
-static void cfg_digest_u64(uint64_t *h1, uint64_t *h2, uint64_t value) {
-    uint8_t bytes[8];
-    for (int i = 0; i < 8; ++i) {
-        bytes[i] = (uint8_t)((value >> (8 * i)) & 0xFFU);
-    }
-    cfg_digest_bytes(h1, h2, bytes, sizeof(bytes));
-}
-
-static void cfg_digest_str(uint64_t *h1, uint64_t *h2, const char *value) {
-    const char *text = value ? value : "";
-    const size_t len = strlen(text);
-    cfg_digest_u64(h1, h2, (uint64_t)len);
-    if (len > 0) {
-        cfg_digest_bytes(h1, h2, text, len);
-    }
-}
-
-static void cfg_digest_value(uint64_t *h1, uint64_t *h2, const sio_value_t *value) {
-    cfg_digest_u64(h1, h2, (uint64_t)value->kind);
-    switch (value->kind) {
-        case SIO_VAL_BOOL:
-            cfg_digest_u64(h1, h2, value->as.bool_val ? 1U : 0U);
-            break;
-        case SIO_VAL_INT:
-            cfg_digest_u64(h1, h2, (uint64_t)value->as.int_val);
-            break;
-        case SIO_VAL_DOUBLE: {
-            double normalized = (value->as.double_val == 0.0) ? 0.0 : value->as.double_val;
-            uint64_t bits = 0;
-            memcpy(&bits, &normalized, sizeof(bits));
-            cfg_digest_u64(h1, h2, bits);
-            break;
-        }
-        case SIO_VAL_STRING:
-            cfg_digest_str(h1, h2, value->as.str_val);
-            break;
-        case SIO_VAL_NULL:
-        default:
-            break;
-    }
-}
-
-static void cfg_digest_user_data(
-    uint64_t *h1,
-    uint64_t *h2,
-    const void *user_data,
-    sio_user_data_digest_fn digest_fn) {
-    if (digest_fn && user_data) {
-        char semantic[33] = {0};
-        digest_fn(user_data, semantic);
-        semantic[32] = '\0';
-        cfg_digest_u64(h1, h2, 1U);
-        cfg_digest_str(h1, h2, semantic);
-    } else {
-        cfg_digest_u64(h1, h2, 0U);
-    }
-}
-
-void sio_engine_config_digest(const sio_engine_t *engine, char out_hex[33]) {
-    if (!out_hex) {
-        return;
-    }
-    uint64_t h1 = 14695981039346656037ULL;
-    uint64_t h2 = 0x9E3779B97F4A7C15ULL;
-    cfg_digest_str(&h1, &h2, "sio.config.v1");
-    if (!engine) {
-        cfg_digest_u64(&h1, &h2, 0);
-    } else {
-        sio_engine_t *eng = as_mut_engine(engine);
-        pthread_mutex_lock(&eng->config_mutex);
-        const sio_compiled_world_t *cw = eng->compiled_world;
-        const sio_world_config_t *cfg = eng->active_config;
-
-        cfg_digest_u64(&h1, &h2, (uint64_t)cw->conflict_policy);
-        cfg_digest_u64(&h1, &h2, (cfg && cfg->has_default_state) ? 1U : 0U);
-        if (cfg && cfg->has_default_state) {
-            cfg_digest_u64(&h1, &h2, (uint64_t)cfg->default_state.count);
-            for (size_t i = 0; i < cfg->default_state.count; ++i) {
-                cfg_digest_str(&h1, &h2, cfg->default_state.items[i].key);
-                cfg_digest_value(&h1, &h2, &cfg->default_state.items[i].value);
-            }
-        }
-
-        cfg_digest_u64(&h1, &h2, (uint64_t)cw->input_rule_count);
-        for (size_t i = 0; i < cw->input_rule_count; ++i) {
-            const sio_owned_input_rule_t *r = &cw->input_rules[i];
-            cfg_digest_str(&h1, &h2, r->id);
-            cfg_digest_u64(&h1, &h2, r->enabled ? 1U : 0U);
-            cfg_digest_u64(&h1, &h2, (uint64_t)r->trigger_inputs.count);
-            for (size_t j = 0; j < r->trigger_inputs.count; ++j) {
-                cfg_digest_str(&h1, &h2, r->trigger_inputs.items[j]);
-            }
-            cfg_digest_u64(&h1, &h2, (uint64_t)r->writes.count);
-            for (size_t j = 0; j < r->writes.count; ++j) {
-                cfg_digest_str(&h1, &h2, r->writes.items[j]);
-            }
-            cfg_digest_user_data(&h1, &h2, r->user_data, r->digest_user_data);
-        }
-
-        cfg_digest_u64(&h1, &h2, (uint64_t)cw->dependent_rule_count);
-        for (size_t i = 0; i < cw->dependent_rule_count; ++i) {
-            const sio_owned_dependent_rule_t *r = &cw->dependent_rules_dag[i];
-            cfg_digest_str(&h1, &h2, r->id);
-            cfg_digest_u64(&h1, &h2, r->enabled ? 1U : 0U);
-            cfg_digest_u64(&h1, &h2, (uint64_t)r->depends_on.count);
-            for (size_t j = 0; j < r->depends_on.count; ++j) {
-                cfg_digest_str(&h1, &h2, r->depends_on.items[j]);
-            }
-            cfg_digest_u64(&h1, &h2, (uint64_t)r->writes.count);
-            for (size_t j = 0; j < r->writes.count; ++j) {
-                cfg_digest_str(&h1, &h2, r->writes.items[j]);
-            }
-            cfg_digest_user_data(&h1, &h2, r->user_data, r->digest_user_data);
-        }
-
-        cfg_digest_u64(&h1, &h2, (uint64_t)cw->invariant_count);
-        for (size_t i = 0; i < cw->invariant_count; ++i) {
-            cfg_digest_str(&h1, &h2, cw->invariants[i].id);
-            cfg_digest_user_data(
-                &h1, &h2, cw->invariants[i].user_data, cw->invariants[i].digest_user_data);
-        }
-        pthread_mutex_unlock(&eng->config_mutex);
-    }
-    snprintf(out_hex, 33, "%016llx%016llx", (unsigned long long)h1, (unsigned long long)h2);
-}
-
 sio_status_t sio_engine_get_dependent_rule_order(
     const sio_engine_t *engine,
     char ***out_ids,
@@ -1114,7 +978,7 @@ sio_status_t sio_engine_reconfigure(
 
     /* Publish snapshot and active config in one lock region (snapshot_mutex ->
        config_mutex) so read-only queries cannot observe a new snapshot paired
-       with the old config digest/rule set. No other path takes config_mutex
+       with the old rule set. No other path takes config_mutex
        then snapshot_mutex, so this order is acyclic. */
     pthread_mutex_lock(&eng->snapshot_mutex);
     pthread_mutex_lock(&eng->config_mutex);
@@ -1897,28 +1761,10 @@ sio_status_t sio_engine_replay_tape(
     const sio_engine_t *engine,
     const sio_replay_tape_t *tape,
     sio_replay_result_t *out_result) {
-    if (!engine || !tape || !out_result) {
+    if (!tape) {
         return SIO_ERR_INVALID_ARG;
-    }
-    if (tape->config_digest[0] != '\0') {
-        char actual[33];
-        sio_engine_config_digest(engine, actual);
-        if (strcmp(actual, tape->config_digest) != 0) {
-            memset(out_result, 0, sizeof(*out_result));
-            return SIO_ERR_CONFIG_MISMATCH;
-        }
     }
     return sio_engine_replay(engine, tape->initial_snapshot, tape->inputs, tape->input_count, out_result);
-}
-
-sio_status_t sio_replay_tape_bind_engine(sio_replay_tape_t *tape, const sio_engine_t *engine) {
-    if (!tape || !engine) {
-        return SIO_ERR_INVALID_ARG;
-    }
-    char digest[33];
-    sio_engine_config_digest(engine, digest);
-    memcpy(tape->config_digest, digest, sizeof(tape->config_digest));
-    return SIO_OK;
 }
 
 void sio_replay_result_free(sio_replay_result_t *res) {

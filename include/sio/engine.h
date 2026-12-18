@@ -76,18 +76,6 @@ const sio_snapshot_t *sio_engine_snapshot(const sio_engine_t *engine);
 sio_conflict_policy_t sio_engine_conflict_policy(const sio_engine_t *engine);
 size_t sio_engine_input_rule_count(const sio_engine_t *engine);
 size_t sio_engine_dependent_rule_count(const sio_engine_t *engine);
-/*
- * Deterministic 128-bit fingerprint of the active compiled world
- * (conflict policy, default state, rule ids/enabled flags/triggers/declared
- * writes/dependencies, invariant ids and optional sio_user_data_digest_fn
- * results), rendered as 32 lowercase hex digits. Declarative JSON rules and
- * invariants provide built-in semantic digests for their conditions, actions,
- * emits and thresholds. It is persisted by sio_persist_save_engine_checkpoint()
- * so recovery can reject configuration drift. C callback bodies and user_data
- * without a digest hook are not introspectable; supply digest_user_data or pin
- * plugin/module hashes when those can change independently.
- */
-void sio_engine_config_digest(const sio_engine_t *engine, char out_hex[33]);
 sio_status_t sio_engine_get_dependent_rule_order(
     const sio_engine_t *engine,
     char ***out_ids,
@@ -159,14 +147,6 @@ sio_status_t sio_engine_replay_tape(
     const sio_engine_t *engine,
     const sio_replay_tape_t *tape,
     sio_replay_result_t *out_result);
-/*
- * Bind a tape to the engine's current config digest (stored inside the tape
- * and serialized as optional JSON field "config_digest"). A bound tape passed
- * to sio_engine_replay_tape() is rejected with SIO_ERR_CONFIG_MISMATCH if the
- * engine's compiled world digest differs. Unbound legacy tapes keep the old
- * behavior; prefer binding before storing or shipping a tape.
- */
-sio_status_t sio_replay_tape_bind_engine(sio_replay_tape_t *tape, const sio_engine_t *engine);
 
 void sio_replay_result_free(sio_replay_result_t *res);
 

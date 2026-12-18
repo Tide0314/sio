@@ -75,127 +75,6 @@ typedef struct {
     sio_value_t expected;
 } decl_invariant_ctx_t;
 
-static void decl_digest_bytes(uint64_t *h1, uint64_t *h2, const void *data, size_t len) {
-    const uint8_t *bytes = (const uint8_t *)data;
-    for (size_t i = 0; i < len; ++i) {
-        *h1 ^= bytes[i];
-        *h1 *= 1099511628211ULL;
-        *h2 ^= (uint64_t)(uint8_t)(bytes[i] ^ 0xA5U);
-        *h2 *= 1099511628211ULL;
-    }
-}
-
-static void decl_digest_u64(uint64_t *h1, uint64_t *h2, uint64_t value) {
-    uint8_t bytes[8];
-    for (int i = 0; i < 8; ++i) {
-        bytes[i] = (uint8_t)((value >> (8 * i)) & 0xFFU);
-    }
-    decl_digest_bytes(h1, h2, bytes, sizeof(bytes));
-}
-
-static void decl_digest_str(uint64_t *h1, uint64_t *h2, const char *text) {
-    const char *s = text ? text : "";
-    const size_t len = strlen(s);
-    decl_digest_u64(h1, h2, (uint64_t)len);
-    if (len > 0) {
-        decl_digest_bytes(h1, h2, s, len);
-    }
-}
-
-static void decl_digest_double(uint64_t *h1, uint64_t *h2, double value) {
-    double normalized = (value == 0.0) ? 0.0 : value;
-    uint64_t bits = 0;
-    memcpy(&bits, &normalized, sizeof(bits));
-    decl_digest_u64(h1, h2, bits);
-}
-
-static void decl_digest_value(uint64_t *h1, uint64_t *h2, const sio_value_t *value) {
-    decl_digest_u64(h1, h2, (uint64_t)value->kind);
-    switch (value->kind) {
-        case SIO_VAL_BOOL:
-            decl_digest_u64(h1, h2, value->as.bool_val ? 1U : 0U);
-            break;
-        case SIO_VAL_INT:
-            decl_digest_u64(h1, h2, (uint64_t)value->as.int_val);
-            break;
-        case SIO_VAL_DOUBLE:
-            decl_digest_double(h1, h2, value->as.double_val);
-            break;
-        case SIO_VAL_STRING:
-            decl_digest_str(h1, h2, value->as.str_val);
-            break;
-        case SIO_VAL_NULL:
-        default:
-            break;
-    }
-}
-
-static void decl_program_digest(const void *user_data, char out_hex[33]) {
-    const decl_program_t *prog = (const decl_program_t *)user_data;
-    uint64_t h1 = 14695981039346656037ULL;
-    uint64_t h2 = 0x9E3779B97F4A7C15ULL;
-    decl_digest_str(&h1, &h2, "sio.decl.program.v1");
-    if (prog) {
-        decl_digest_u64(&h1, &h2, (uint64_t)prog->condition_count);
-        for (size_t i = 0; i < prog->condition_count; ++i) {
-            const decl_cond_t *c = &prog->conditions[i];
-            decl_digest_str(&h1, &h2, c->op);
-            decl_digest_str(&h1, &h2, c->key);
-            decl_digest_u64(&h1, &h2, c->has_value ? 1U : 0U);
-            if (c->has_value) {
-                decl_digest_value(&h1, &h2, &c->value);
-            }
-        }
-        decl_digest_u64(&h1, &h2, (uint64_t)prog->action_count);
-        for (size_t i = 0; i < prog->action_count; ++i) {
-            const decl_action_t *a = &prog->actions[i];
-            decl_digest_str(&h1, &h2, a->op);
-            decl_digest_u64(&h1, &h2, a->key ? 1U : 0U);
-            if (a->key) decl_digest_str(&h1, &h2, a->key);
-            decl_digest_u64(&h1, &h2, a->from_key ? 1U : 0U);
-            if (a->from_key) decl_digest_str(&h1, &h2, a->from_key);
-            decl_digest_u64(&h1, &h2, a->from_payload ? 1U : 0U);
-            if (a->from_payload) decl_digest_str(&h1, &h2, a->from_payload);
-            decl_digest_u64(&h1, &h2, a->has_value ? 1U : 0U);
-            if (a->has_value) decl_digest_value(&h1, &h2, &a->value);
-            decl_digest_u64(&h1, &h2, (uint64_t)a->step);
-            decl_digest_u64(&h1, &h2, a->reason ? 1U : 0U);
-            if (a->reason) decl_digest_str(&h1, &h2, a->reason);
-        }
-        decl_digest_u64(&h1, &h2, (uint64_t)prog->emit_count);
-        for (size_t i = 0; i < prog->emit_count; ++i) {
-            const decl_emit_t *e = &prog->emits[i];
-            decl_digest_str(&h1, &h2, e->type);
-            decl_digest_u64(&h1, &h2, (uint64_t)e->payload.count);
-            for (size_t j = 0; j < e->payload.count; ++j) {
-                decl_digest_str(&h1, &h2, e->payload.items[j].key);
-                decl_digest_value(&h1, &h2, &e->payload.items[j].value);
-            }
-            decl_digest_u64(&h1, &h2, (uint64_t)e->binding_count);
-            for (size_t j = 0; j < e->binding_count; ++j) {
-                decl_digest_str(&h1, &h2, e->bindings[j].out_field);
-                decl_digest_str(&h1, &h2, e->bindings[j].state_key);
-            }
-        }
-    }
-    snprintf(out_hex, 33, "%016llx%016llx", (unsigned long long)h1, (unsigned long long)h2);
-}
-
-static void decl_invariant_digest(const void *user_data, char out_hex[33]) {
-    const decl_invariant_ctx_t *ctx = (const decl_invariant_ctx_t *)user_data;
-    uint64_t h1 = 14695981039346656037ULL;
-    uint64_t h2 = 0x9E3779B97F4A7C15ULL;
-    decl_digest_str(&h1, &h2, "sio.decl.invariant.v1");
-    if (ctx) {
-        decl_digest_str(&h1, &h2, ctx->key);
-        decl_digest_str(&h1, &h2, ctx->op);
-        decl_digest_double(&h1, &h2, ctx->min_val);
-        decl_digest_double(&h1, &h2, ctx->max_val);
-        decl_digest_value(&h1, &h2, &ctx->expected);
-    }
-    snprintf(out_hex, 33, "%016llx%016llx", (unsigned long long)h1, (unsigned long long)h2);
-}
-
 static void decl_program_free(void *ptr) {
     decl_program_t *prog = (decl_program_t *)ptr;
     if (!prog) {
@@ -712,7 +591,6 @@ sio_status_t sio_owned_input_rule_clone(sio_owned_input_rule_t *dst, const sio_o
     }
     dst->enabled = src->enabled;
     dst->evaluate = src->evaluate;
-    dst->digest_user_data = src->digest_user_data;
     if (clone_user_data_for_owned(
             &dst->user_data,
             &dst->clone_user_data,
@@ -752,7 +630,6 @@ sio_status_t sio_owned_dependent_rule_clone(
     }
     dst->enabled = src->enabled;
     dst->evaluate = src->evaluate;
-    dst->digest_user_data = src->digest_user_data;
     if (clone_user_data_for_owned(
             &dst->user_data,
             &dst->clone_user_data,
@@ -786,7 +663,6 @@ sio_status_t sio_owned_invariant_clone(sio_owned_invariant_t *dst, const sio_own
         return SIO_ERR_OOM;
     }
     dst->check = src->check;
-    dst->digest_user_data = src->digest_user_data;
     if (clone_user_data_for_owned(
             &dst->user_data,
             &dst->clone_user_data,
@@ -969,7 +845,6 @@ sio_status_t sio_world_config_add_input_rule(
     owned.id = sio_strdup(desc->id);
     owned.enabled = desc->enabled;
     owned.evaluate = desc->evaluate;
-    owned.digest_user_data = desc->digest_user_data;
 
     if (!owned.id) {
         sio_owned_input_rule_free(&owned);
@@ -1062,7 +937,6 @@ sio_status_t sio_world_config_add_dependent_rule(
     owned.id = sio_strdup(desc->id);
     owned.enabled = desc->enabled;
     owned.evaluate = desc->evaluate;
-    owned.digest_user_data = desc->digest_user_data;
 
     if (!owned.id) {
         sio_owned_dependent_rule_free(&owned);
@@ -1150,7 +1024,6 @@ sio_status_t sio_world_config_add_invariant(
         return SIO_ERR_OOM;
     }
     owned.check = desc->check;
-    owned.digest_user_data = desc->digest_user_data;
     if (desc->user_data && desc->clone_user_data) {
         owned.user_data = desc->clone_user_data(desc->user_data);
         if (!owned.user_data) {
@@ -1760,7 +1633,6 @@ sio_status_t sio_world_config_from_json_string(
                     .user_data = prog,
                     .clone_user_data = decl_program_clone,
                     .destroy_user_data = decl_program_free,
-                    .digest_user_data = decl_program_digest,
                 };
                 const sio_status_t ast = sio_world_config_add_input_rule(cfg, &desc, err);
                 decl_program_free(prog);
@@ -1813,7 +1685,6 @@ sio_status_t sio_world_config_from_json_string(
                     .user_data = prog,
                     .clone_user_data = decl_program_clone,
                     .destroy_user_data = decl_program_free,
-                    .digest_user_data = decl_program_digest,
                 };
                 const sio_status_t ast = sio_world_config_add_dependent_rule(cfg, &desc, err);
                 decl_program_free(prog);
@@ -1916,7 +1787,6 @@ sio_status_t sio_world_config_from_json_string(
                 .user_data = ctx,
                 .clone_user_data = decl_invariant_clone,
                 .destroy_user_data = decl_invariant_free,
-                .digest_user_data = decl_invariant_digest,
             };
             const sio_status_t ast = sio_world_config_add_invariant(cfg, &desc, err);
             decl_invariant_free(ctx);

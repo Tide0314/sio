@@ -208,19 +208,6 @@ sio_status_t sio_input_from_json_string(const char *json_text, sio_input_t *out_
 }
 
 /* ReplayTape */
-static bool replay_digest_valid(const char *digest) {
-    if (!digest || strlen(digest) != 32U) {
-        return false;
-    }
-    for (size_t i = 0; i < 32U; ++i) {
-        const char c = digest[i];
-        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
-            return false;
-        }
-    }
-    return true;
-}
-
 sio_status_t sio_replay_tape_init(sio_replay_tape_t *tape, const sio_snapshot_t *initial_snapshot) {
     if (!tape || !initial_snapshot) {
         return SIO_ERR_INVALID_ARG;
@@ -268,11 +255,6 @@ char *sio_replay_tape_to_json_string(const sio_replay_tape_t *tape, bool pretty,
         sio_error_set(err, SIO_ERR_INVALID_ARG, "Invalid ReplayTape");
         return NULL;
     }
-    const bool has_digest = tape->config_digest[0] != '\0';
-    if (has_digest && !replay_digest_valid(tape->config_digest)) {
-        sio_error_set(err, SIO_ERR_INVALID_ARG, "ReplayTape config_digest must be 32 lowercase hex digits");
-        return NULL;
-    }
     cJSON *root = cJSON_CreateObject();
     cJSON *arr = cJSON_CreateArray();
     cJSON *snap_json = sio_snapshot_to_cjson(tape->initial_snapshot);
@@ -288,13 +270,6 @@ char *sio_replay_tape_to_json_string(const sio_replay_tape_t *tape, bool pretty,
         cJSON_Delete(arr);
         cJSON_Delete(snap_json);
         sio_error_set(err, SIO_ERR_OOM, "Failed serializing ReplayTape header");
-        return NULL;
-    }
-    if (has_digest && cJSON_AddStringToObject(root, "config_digest", tape->config_digest) == NULL) {
-        cJSON_Delete(root);
-        cJSON_Delete(arr);
-        cJSON_Delete(snap_json);
-        sio_error_set(err, SIO_ERR_OOM, "Failed serializing ReplayTape config digest");
         return NULL;
     }
     if (!sio_cjson_add_take(root, "initial_snapshot", snap_json)) {
@@ -362,16 +337,6 @@ sio_status_t sio_replay_tape_from_json_string(
             return SIO_ERR_JSON_PARSE;
         }
     }
-    char parsed_digest[33] = {0};
-    const cJSON *digest_j = cJSON_GetObjectItemCaseSensitive(root, "config_digest");
-    if (digest_j) {
-        if (!cJSON_IsString(digest_j) || !replay_digest_valid(digest_j->valuestring)) {
-            cJSON_Delete(root);
-            sio_error_set(err, SIO_ERR_JSON_PARSE, "ReplayTape 'config_digest' must be 32 lowercase hex digits");
-            return SIO_ERR_JSON_PARSE;
-        }
-        memcpy(parsed_digest, digest_j->valuestring, 33);
-    }
     const cJSON *snap_j = cJSON_GetObjectItemCaseSensitive(root, "initial_snapshot");
     const cJSON *inputs_j = cJSON_GetObjectItemCaseSensitive(root, "inputs");
     if (!snap_j || !inputs_j || !cJSON_IsArray(inputs_j)) {
@@ -392,8 +357,6 @@ sio_status_t sio_replay_tape_from_json_string(
         cJSON_Delete(root);
         return st;
     }
-    memcpy(out_tape->config_digest, parsed_digest, sizeof(parsed_digest));
-
     const cJSON *item = NULL;
     cJSON_ArrayForEach(item, inputs_j) {
         sio_input_t in;

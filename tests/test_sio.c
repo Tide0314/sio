@@ -937,7 +937,6 @@ static void test_deterministic_replay(void) {
 
     sio_replay_tape_t tape;
     SIO_ASSERT(sio_replay_tape_init(&tape, s0) == SIO_OK);
-    SIO_ASSERT(sio_replay_tape_bind_engine(&tape, live) == SIO_OK);
 
     sio_kv_map_t fp;
     sio_kv_map_init(&fp);
@@ -967,14 +966,6 @@ static void test_deterministic_replay(void) {
     sio_free_string(tape_json);
 
     sio_engine_t *rep_eng = sio_examples_smart_light_world(&err);
-    SIO_ASSERT_STREQ(restored_tape.config_digest, tape.config_digest);
-    sio_engine_t *empty_eng = sio_engine_create(NULL, NULL, &err);
-    SIO_ASSERT(empty_eng != NULL);
-    sio_replay_result_t rep_bad;
-    SIO_ASSERT_EQ_INT(sio_engine_replay_tape(empty_eng, &restored_tape, &rep_bad),
-                      SIO_ERR_CONFIG_MISMATCH);
-    SIO_ASSERT_EQ_INT(rep_bad.all_committed, 0);
-    sio_engine_destroy(empty_eng);
     sio_replay_result_t rep1, rep2;
     SIO_ASSERT(sio_engine_replay_tape(rep_eng, &restored_tape, &rep1) == SIO_OK);
     SIO_ASSERT(sio_engine_replay_tape(rep_eng, &restored_tape, &rep2) == SIO_OK);
@@ -2244,7 +2235,7 @@ static void test_persistence_resume_and_rotation(void) {
     rv_evolve_and_append_inc(eng, wal); /* seq 2, x=2 */
     SIO_ASSERT_EQ_INT(sio_wal_last_seq(wal), 2);
     snap = sio_engine_snapshot(eng);
-    SIO_ASSERT(sio_persist_save_engine_checkpoint(ckpt_path, eng, wal, &err) == SIO_OK);
+    SIO_ASSERT(sio_persist_save_checkpoint(ckpt_path, snap, wal, &err) == SIO_OK);
     sio_snapshot_release(snap);
     rv_evolve_and_append_inc(eng, wal); /* seq 3, x=3; not reflected in the checkpoint */
     sio_wal_close(wal);
@@ -2265,7 +2256,7 @@ static void test_persistence_resume_and_rotation(void) {
     /* Save a second checkpoint at seq 3, rotate WAL to a new generation, then append seq 1. */
     SIO_ASSERT(sio_wal_open(wal_path, true, &wal, &err) == SIO_OK);
     SIO_ASSERT_EQ_INT(sio_wal_last_seq(wal), 3);
-    SIO_ASSERT(sio_persist_save_engine_checkpoint(ckpt2_path, eng, wal, &err) == SIO_OK);
+    SIO_ASSERT(sio_persist_save_checkpoint(ckpt2_path, snap, wal, &err) == SIO_OK);
     sio_snapshot_release(snap);
     SIO_ASSERT(sio_wal_truncate(wal, &err) == SIO_OK);
     rv_append_inc(wal); /* fresh generation seq 1, not yet reflected in ckpt2 */
@@ -2285,20 +2276,6 @@ static void test_persistence_resume_and_rotation(void) {
     SIO_ASSERT_EQ_INT(sio_snapshot_version(snap), 4);
     sio_snapshot_release(snap);
     sio_engine_destroy(eng);
-
-    /* The checkpoint is bound to the engine config digest: config drift must fail. */
-    sio_world_config_t *drifted_cfg = rv_counter_config(true);
-    eng = NULL;
-    replayed = 0;
-    tail_ignored = false;
-    err = (sio_error_t){0};
-    SIO_ASSERT_EQ_INT(sio_persist_recover_engine(drifted_cfg, base, ckpt2_path, wal_path,
-                                                 &eng, &replayed, &tail_ignored, &err),
-                      SIO_ERR_CONFIG_MISMATCH);
-    SIO_ASSERT(eng == NULL);
-    SIO_ASSERT_EQ_INT(replayed, 0);
-    SIO_ASSERT(strstr(err.message, "config digest") != NULL);
-    sio_world_config_destroy(drifted_cfg);
 
     /* A WAL record that does not commit is a recovery error, not a silent skip. */
     sio_world_config_t *bad_cfg = rv_counter_config(true);
@@ -2322,7 +2299,9 @@ static void test_persistence_resume_and_rotation(void) {
     sio_wal_t *hdr_wal_handle = NULL;
     SIO_ASSERT(sio_wal_open(hdr_wal, true, &hdr_wal_handle, &err) == SIO_OK);
     rv_evolve_and_append_inc(hdr_eng, hdr_wal_handle); /* x=1, seq=1 */
-    SIO_ASSERT(sio_persist_save_engine_checkpoint(hdr_ckpt, hdr_eng, hdr_wal_handle, &err) == SIO_OK);
+    snap = sio_engine_snapshot(hdr_eng);
+    SIO_ASSERT(sio_persist_save_checkpoint(hdr_ckpt, snap, hdr_wal_handle, &err) == SIO_OK);
+    sio_snapshot_release(snap);
     sio_wal_close(hdr_wal_handle);
     sio_engine_destroy(hdr_eng);
     FILE *hdr_file = fopen(hdr_wal, "r+b");
@@ -2446,13 +2425,6 @@ static void test_durable_world_facade(void) {
     sio_durable_world_destroy(world);
     world = NULL;
 
-    /* The facade's checkpoint is still config-bound. */
-    sio_world_config_t *drift = rv_counter_config(true);
-    SIO_ASSERT_EQ_INT(sio_durable_world_open(drift, base, ckpt_path, wal_path, true, &world, &err),
-                      SIO_ERR_CONFIG_MISMATCH);
-    SIO_ASSERT(world == NULL);
-
-    sio_world_config_destroy(drift);
     sio_input_free(&inc);
     sio_world_config_destroy(cfg);
     sio_snapshot_release(base);
@@ -2588,64 +2560,6 @@ static void test_config_validation_hardening(void) {
         SIO_ERR_INVALID_ARG);
     sio_world_config_destroy(hook_cfg);
 
-    /* Engine config fingerprints are stable and change when the compiled world changes. */
-    sio_world_config_t *c1 = rv_counter_config(false);
-    sio_world_config_t *c2 = rv_counter_config(false);
-    sio_world_config_t *c3 = rv_counter_config(true);
-    sio_kv_map_init(&init);
-    SIO_ASSERT(sio_kv_map_set_int(&init, "x", 0) == SIO_OK);
-    sio_engine_t *e1 = sio_engine_create_from_state(&init, c1, &err);
-    sio_engine_t *e2 = sio_engine_create_from_state(&init, c2, &err);
-    sio_engine_t *e3 = sio_engine_create_from_state(&init, c3, &err);
-    SIO_ASSERT(e1 && e2 && e3);
-    sio_kv_map_free(&init);
-    sio_world_config_destroy(c1);
-    sio_world_config_destroy(c2);
-    sio_world_config_destroy(c3);
-    char d1[33], d2[33], d3[33];
-    sio_engine_config_digest(e1, d1);
-    sio_engine_config_digest(e2, d2);
-    sio_engine_config_digest(e3, d3);
-    SIO_ASSERT_STREQ(d1, d2);
-    SIO_ASSERT(strcmp(d1, d3) != 0);
-    SIO_ASSERT_EQ_INT(strlen(d1), 32);
-    sio_engine_destroy(e1);
-    sio_engine_destroy(e2);
-    sio_engine_destroy(e3);
-
-    /* Same ids/structure but different declarative semantics must change the digest. */
-    const char *semantic_configs[] = {
-        "{\"rules\":[{\"id\":\"r\",\"kind\":\"input\",\"on_input\":\"go\",\"writes\":[\"x\"],"
-        "\"actions\":[{\"op\":\"increment\",\"key\":\"x\",\"by\":1}]}],"
-        "\"invariants\":[{\"id\":\"i\",\"key\":\"x\",\"op\":\"between\",\"min\":0,\"max\":9}]}",
-        "{\"rules\":[{\"id\":\"r\",\"kind\":\"input\",\"on_input\":\"go\",\"writes\":[\"x\"],"
-        "\"actions\":[{\"op\":\"increment\",\"key\":\"x\",\"by\":1}]}],"
-        "\"invariants\":[{\"id\":\"i\",\"key\":\"x\",\"op\":\"between\",\"min\":0,\"max\":9}]}",
-        "{\"rules\":[{\"id\":\"r\",\"kind\":\"input\",\"on_input\":\"go\",\"writes\":[\"x\"],"
-        "\"actions\":[{\"op\":\"increment\",\"key\":\"x\",\"by\":2}]}],"
-        "\"invariants\":[{\"id\":\"i\",\"key\":\"x\",\"op\":\"between\",\"min\":0,\"max\":5}]}",
-        "{\"rules\":[{\"id\":\"r\",\"kind\":\"input\",\"on_input\":\"go\",\"writes\":[\"x\"],"
-        "\"when\":[{\"key\":\"x\",\"op\":\"gte\",\"value\":1}],"
-        "\"actions\":[{\"op\":\"increment\",\"key\":\"x\",\"by\":1}]}],"
-        "\"invariants\":[{\"id\":\"i\",\"key\":\"x\",\"op\":\"between\",\"min\":0,\"max\":9}]}",
-    };
-    char semantic_digests[4][33];
-    for (size_t i = 0; i < 4; ++i) {
-        err = (sio_error_t){0};
-        cfg = NULL;
-        SIO_ASSERT(sio_world_config_from_json_string(semantic_configs[i], NULL, &cfg, &err) == SIO_OK);
-        sio_kv_map_init(&init);
-        SIO_ASSERT(sio_kv_map_set_int(&init, "x", 0) == SIO_OK);
-        eng = sio_engine_create_from_state(&init, cfg, &err);
-        SIO_ASSERT(eng != NULL);
-        sio_kv_map_free(&init);
-        sio_world_config_destroy(cfg);
-        sio_engine_config_digest(eng, semantic_digests[i]);
-        sio_engine_destroy(eng);
-    }
-    SIO_ASSERT_STREQ(semantic_digests[0], semantic_digests[1]);
-    SIO_ASSERT(strcmp(semantic_digests[0], semantic_digests[2]) != 0);
-    SIO_ASSERT(strcmp(semantic_digests[0], semantic_digests[3]) != 0);
 }
 
 /* 23. Static world schema/buffer validation, full-step reentrancy guard, sink clear. */
@@ -2964,7 +2878,6 @@ static void test_property_roundtrip(void) {
         sio_replay_tape_t tape;
         SIO_ASSERT(sio_replay_tape_init(&tape, initial) == SIO_OK);
         sio_snapshot_release(initial);
-        SIO_ASSERT(sio_replay_tape_bind_engine(&tape, live) == SIO_OK);
         bool all_committed = true;
         for (int step = 0; step < 30; ++step) {
             const uint64_t choice = rv_next_u64(&state) % 4;

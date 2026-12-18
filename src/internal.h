@@ -120,7 +120,6 @@ typedef struct {
     void *user_data;
     sio_user_data_clone_fn clone_user_data;
     sio_user_data_destroy_fn destroy_user_data;
-    sio_user_data_digest_fn digest_user_data;
 } sio_owned_input_rule_t;
 
 typedef struct {
@@ -132,7 +131,6 @@ typedef struct {
     void *user_data;
     sio_user_data_clone_fn clone_user_data;
     sio_user_data_destroy_fn destroy_user_data;
-    sio_user_data_digest_fn digest_user_data;
 } sio_owned_dependent_rule_t;
 
 typedef struct {
@@ -141,7 +139,6 @@ typedef struct {
     void *user_data;
     sio_user_data_clone_fn clone_user_data;
     sio_user_data_destroy_fn destroy_user_data;
-    sio_user_data_digest_fn digest_user_data;
 } sio_owned_invariant_t;
 
 struct sio_world_config {
