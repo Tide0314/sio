@@ -118,12 +118,16 @@ cmake --install build --prefix /usr/local
   v0.1 use the old frame format and must not be mixed with v0.2+.
 - **Config-bound checkpoints**: `sio_engine_config_digest(engine, hex)` computes
   a deterministic 128-bit fingerprint of the active compiled world (policy,
-  defaults, rule ids/triggers/writes/dependencies/enabled flags, invariant ids).
-  Save with `sio_persist_save_engine_checkpoint(path, engine, wal, &err)` and
+  defaults, rule ids/triggers/writes/dependencies/enabled flags, invariant ids,
+  and optional `digest_user_data` semantic fingerprints). Declarative JSON
+  rules/invariants automatically contribute their actions, conditions, emitted
+  payloads and invariant thresholds. Save with
+  `sio_persist_save_engine_checkpoint(path, engine, wal, &err)` and
   recovery rejects a different configuration with `SIO_ERR_CONFIG_MISMATCH`
-  before replaying WAL inputs. The fingerprint deliberately does not hash C
-  callback bodies or borrowed `user_data`; pin plugin/module hashes alongside it
-  when those can vary independently.
+  before replaying WAL inputs. Custom C callbacks with opaque `user_data` should
+  provide `digest_user_data` or pin plugin/module hashes alongside it.
+  Engine checkpointing and WAL use are single-writer: the caller must serialize
+  checkpoint capture with concurrent `evolve`/`reconfigure` and WAL appends.
 - **Callback ownership**: the call that removes an output sink waits for that
   subscription's in-flight callback from another thread, and a sink may remove
   itself in its own callback; no later output in that dispatch observes the
