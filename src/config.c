@@ -1,5 +1,6 @@
 #include "internal.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -306,7 +307,17 @@ static void execute_decl_program(
         }
         if (strcmp(act->op, "increment") == 0) {
             const int64_t cur = sio_view_get_int(view, act->key, 0);
-            sio_proposal_set_int(prop, act->key, cur + act->step);
+            const int64_t step = act->step;
+            /* Checked addition: both directions avoid signed overflow UB. */
+            const bool overflow =
+                (step > 0 && cur > INT64_MAX - step) || (step < 0 && cur < INT64_MIN - step);
+            if (overflow) {
+                char msg[192];
+                snprintf(msg, sizeof(msg), "Integer overflow incrementing key '%s'", act->key);
+                sio_proposal_fail(prop, msg);
+                return;
+            }
+            sio_proposal_set_int(prop, act->key, cur + step);
             continue;
         }
         if (strcmp(act->op, "set") == 0) {
@@ -519,6 +530,55 @@ sio_status_t sio_rule_registry_register_dependent(
     return SIO_OK;
 }
 
+/* User-data ownership helpers.
+ *
+ * When user_data is non-NULL the clone/destroy hooks form an ownership pair:
+ * either both are supplied (config clones and later destroys the copy) or both
+ * are NULL (the pointer is borrowed and the config never frees it). Supplying
+ * only one hook is ambiguous and rejected by the add_* functions.
+ *
+ * Cloning is intentionally defensive about configs created by older code or
+ * corrupted by other means: a non-NULL user_data without clone_user_data is
+ * treated as borrowed and destroy_user_data is not inherited, so two configs
+ * can never end up owning (and freeing) the same pointer. */
+static bool user_data_hooks_valid(
+    const void *user_data,
+    sio_user_data_clone_fn clone_user_data,
+    sio_user_data_destroy_fn destroy_user_data) {
+    if (!user_data) {
+        return true;
+    }
+    return (clone_user_data != NULL) == (destroy_user_data != NULL);
+}
+
+static sio_status_t clone_user_data_for_owned(
+    void **dst_user_data,
+    sio_user_data_clone_fn *dst_clone,
+    sio_user_data_destroy_fn *dst_destroy,
+    void *src_user_data,
+    sio_user_data_clone_fn src_clone,
+    sio_user_data_destroy_fn src_destroy) {
+    *dst_user_data = NULL;
+    *dst_clone = NULL;
+    *dst_destroy = NULL;
+    if (!src_user_data) {
+        return SIO_OK;
+    }
+    if (!src_clone) {
+        /* Borrowed pointer: keep it, but never inherit a mismatched destroy hook. */
+        *dst_user_data = src_user_data;
+        return SIO_OK;
+    }
+    void *copy = src_clone(src_user_data);
+    if (!copy) {
+        return SIO_ERR_OOM;
+    }
+    *dst_user_data = copy;
+    *dst_clone = src_clone;
+    *dst_destroy = src_destroy;
+    return SIO_OK;
+}
+
 /* Owned rule lifecycle */
 sio_status_t sio_owned_input_rule_clone(sio_owned_input_rule_t *dst, const sio_owned_input_rule_t *src) {
     memset(dst, 0, sizeof(*dst));
@@ -531,16 +591,15 @@ sio_status_t sio_owned_input_rule_clone(sio_owned_input_rule_t *dst, const sio_o
     }
     dst->enabled = src->enabled;
     dst->evaluate = src->evaluate;
-    dst->clone_user_data = src->clone_user_data;
-    dst->destroy_user_data = src->destroy_user_data;
-    if (src->user_data && src->clone_user_data) {
-        dst->user_data = src->clone_user_data(src->user_data);
-        if (!dst->user_data) {
-            sio_owned_input_rule_free(dst);
-            return SIO_ERR_OOM;
-        }
-    } else {
-        dst->user_data = src->user_data;
+    if (clone_user_data_for_owned(
+            &dst->user_data,
+            &dst->clone_user_data,
+            &dst->destroy_user_data,
+            src->user_data,
+            src->clone_user_data,
+            src->destroy_user_data) != SIO_OK) {
+        sio_owned_input_rule_free(dst);
+        return SIO_ERR_OOM;
     }
     return SIO_OK;
 }
@@ -571,16 +630,15 @@ sio_status_t sio_owned_dependent_rule_clone(
     }
     dst->enabled = src->enabled;
     dst->evaluate = src->evaluate;
-    dst->clone_user_data = src->clone_user_data;
-    dst->destroy_user_data = src->destroy_user_data;
-    if (src->user_data && src->clone_user_data) {
-        dst->user_data = src->clone_user_data(src->user_data);
-        if (!dst->user_data) {
-            sio_owned_dependent_rule_free(dst);
-            return SIO_ERR_OOM;
-        }
-    } else {
-        dst->user_data = src->user_data;
+    if (clone_user_data_for_owned(
+            &dst->user_data,
+            &dst->clone_user_data,
+            &dst->destroy_user_data,
+            src->user_data,
+            src->clone_user_data,
+            src->destroy_user_data) != SIO_OK) {
+        sio_owned_dependent_rule_free(dst);
+        return SIO_ERR_OOM;
     }
     return SIO_OK;
 }
@@ -605,16 +663,15 @@ sio_status_t sio_owned_invariant_clone(sio_owned_invariant_t *dst, const sio_own
         return SIO_ERR_OOM;
     }
     dst->check = src->check;
-    dst->clone_user_data = src->clone_user_data;
-    dst->destroy_user_data = src->destroy_user_data;
-    if (src->user_data && src->clone_user_data) {
-        dst->user_data = src->clone_user_data(src->user_data);
-        if (!dst->user_data) {
-            sio_owned_invariant_free(dst);
-            return SIO_ERR_OOM;
-        }
-    } else {
-        dst->user_data = src->user_data;
+    if (clone_user_data_for_owned(
+            &dst->user_data,
+            &dst->clone_user_data,
+            &dst->destroy_user_data,
+            src->user_data,
+            src->clone_user_data,
+            src->destroy_user_data) != SIO_OK) {
+        sio_owned_invariant_free(dst);
+        return SIO_ERR_OOM;
     }
     return SIO_OK;
 }
@@ -768,44 +825,69 @@ sio_status_t sio_world_config_add_input_rule(
         sio_error_set(err, SIO_ERR_INVALID_ARG, "Invalid sio_input_rule_desc_t");
         return SIO_ERR_INVALID_ARG;
     }
+    if (!user_data_hooks_valid(desc->user_data, desc->clone_user_data, desc->destroy_user_data)) {
+        sio_error_set(
+            err,
+            SIO_ERR_INVALID_ARG,
+            "Input rule '%s': user_data requires both clone_user_data and destroy_user_data",
+            desc->id);
+        return SIO_ERR_INVALID_ARG;
+    }
+    if (desc->write_count > 0 && !desc->writes) {
+        sio_error_set(err, SIO_ERR_INVALID_ARG, "Input rule '%s': writes is NULL with write_count > 0", desc->id);
+        return SIO_ERR_INVALID_ARG;
+    }
 
     sio_owned_input_rule_t owned;
     memset(&owned, 0, sizeof(owned));
-    owned.id = sio_strdup(desc->id);
     sio_str_list_init(&owned.trigger_inputs);
     sio_str_set_init(&owned.writes);
+    owned.id = sio_strdup(desc->id);
     owned.enabled = desc->enabled;
     owned.evaluate = desc->evaluate;
-    owned.clone_user_data = desc->clone_user_data;
-    owned.destroy_user_data = desc->destroy_user_data;
 
     if (!owned.id) {
         sio_owned_input_rule_free(&owned);
+        sio_error_set(err, SIO_ERR_OOM, "Out of memory copying input rule id");
         return SIO_ERR_OOM;
     }
     for (size_t i = 0; i < desc->trigger_count; ++i) {
-        if (!desc->trigger_inputs[i] || desc->trigger_inputs[i][0] == '\0' ||
-            sio_str_list_push(&owned.trigger_inputs, desc->trigger_inputs[i]) != SIO_OK) {
+        if (!desc->trigger_inputs[i] || desc->trigger_inputs[i][0] == '\0') {
             sio_owned_input_rule_free(&owned);
             sio_error_set(err, SIO_ERR_INVALID_ARG, "Invalid trigger_input in rule '%s'", desc->id);
             return SIO_ERR_INVALID_ARG;
         }
+        const sio_status_t pst = sio_str_list_push(&owned.trigger_inputs, desc->trigger_inputs[i]);
+        if (pst != SIO_OK) {
+            sio_owned_input_rule_free(&owned);
+            sio_error_set(err, pst, "Out of memory copying trigger_input for rule '%s'", desc->id);
+            return pst;
+        }
     }
     for (size_t i = 0; i < desc->write_count; ++i) {
-        if (!desc->writes || !desc->writes[i] || desc->writes[i][0] == '\0' ||
-            sio_str_set_add(&owned.writes, desc->writes[i]) != SIO_OK) {
+        if (!desc->writes[i] || desc->writes[i][0] == '\0') {
             sio_owned_input_rule_free(&owned);
             sio_error_set(err, SIO_ERR_INVALID_ARG, "Invalid write key in rule '%s'", desc->id);
             return SIO_ERR_INVALID_ARG;
+        }
+        const sio_status_t wst = sio_str_set_add(&owned.writes, desc->writes[i]);
+        if (wst != SIO_OK) {
+            sio_owned_input_rule_free(&owned);
+            sio_error_set(err, wst, "Out of memory copying write key for rule '%s'", desc->id);
+            return wst;
         }
     }
     if (desc->user_data && desc->clone_user_data) {
         owned.user_data = desc->clone_user_data(desc->user_data);
         if (!owned.user_data) {
             sio_owned_input_rule_free(&owned);
+            sio_error_set(err, SIO_ERR_OOM, "Out of memory cloning user_data for rule '%s'", desc->id);
             return SIO_ERR_OOM;
         }
-    } else {
+        owned.clone_user_data = desc->clone_user_data;
+        owned.destroy_user_data = desc->destroy_user_data;
+    } else if (desc->user_data) {
+        /* Both hooks are NULL: borrowed, non-owning user_data. */
         owned.user_data = desc->user_data;
     }
 
@@ -815,6 +897,7 @@ sio_status_t sio_world_config_add_input_rule(
             cfg->input_rules, new_cap * sizeof(sio_owned_input_rule_t));
         if (!arr) {
             sio_owned_input_rule_free(&owned);
+            sio_error_set(err, SIO_ERR_OOM, "Out of memory growing input rule array");
             return SIO_ERR_OOM;
         }
         cfg->input_rules = arr;
@@ -833,44 +916,70 @@ sio_status_t sio_world_config_add_dependent_rule(
         sio_error_set(err, SIO_ERR_INVALID_ARG, "Invalid sio_dependent_rule_desc_t");
         return SIO_ERR_INVALID_ARG;
     }
+    if (!user_data_hooks_valid(desc->user_data, desc->clone_user_data, desc->destroy_user_data)) {
+        sio_error_set(
+            err,
+            SIO_ERR_INVALID_ARG,
+            "Dependent rule '%s': user_data requires both clone_user_data and destroy_user_data",
+            desc->id);
+        return SIO_ERR_INVALID_ARG;
+    }
+    if (desc->write_count > 0 && !desc->writes) {
+        sio_error_set(
+            err, SIO_ERR_INVALID_ARG, "Dependent rule '%s': writes is NULL with write_count > 0", desc->id);
+        return SIO_ERR_INVALID_ARG;
+    }
 
     sio_owned_dependent_rule_t owned;
     memset(&owned, 0, sizeof(owned));
-    owned.id = sio_strdup(desc->id);
     sio_str_set_init(&owned.depends_on);
     sio_str_set_init(&owned.writes);
+    owned.id = sio_strdup(desc->id);
     owned.enabled = desc->enabled;
     owned.evaluate = desc->evaluate;
-    owned.clone_user_data = desc->clone_user_data;
-    owned.destroy_user_data = desc->destroy_user_data;
 
     if (!owned.id) {
         sio_owned_dependent_rule_free(&owned);
+        sio_error_set(err, SIO_ERR_OOM, "Out of memory copying dependent rule id");
         return SIO_ERR_OOM;
     }
     for (size_t i = 0; i < desc->depends_count; ++i) {
-        if (!desc->depends_on[i] || desc->depends_on[i][0] == '\0' ||
-            sio_str_set_add(&owned.depends_on, desc->depends_on[i]) != SIO_OK) {
+        if (!desc->depends_on[i] || desc->depends_on[i][0] == '\0') {
             sio_owned_dependent_rule_free(&owned);
             sio_error_set(err, SIO_ERR_INVALID_ARG, "Invalid depends_on key in rule '%s'", desc->id);
             return SIO_ERR_INVALID_ARG;
         }
+        const sio_status_t dst = sio_str_set_add(&owned.depends_on, desc->depends_on[i]);
+        if (dst != SIO_OK) {
+            sio_owned_dependent_rule_free(&owned);
+            sio_error_set(err, dst, "Out of memory copying depends_on key for rule '%s'", desc->id);
+            return dst;
+        }
     }
     for (size_t i = 0; i < desc->write_count; ++i) {
-        if (!desc->writes || !desc->writes[i] || desc->writes[i][0] == '\0' ||
-            sio_str_set_add(&owned.writes, desc->writes[i]) != SIO_OK) {
+        if (!desc->writes[i] || desc->writes[i][0] == '\0') {
             sio_owned_dependent_rule_free(&owned);
             sio_error_set(err, SIO_ERR_INVALID_ARG, "Invalid write key in rule '%s'", desc->id);
             return SIO_ERR_INVALID_ARG;
+        }
+        const sio_status_t wst = sio_str_set_add(&owned.writes, desc->writes[i]);
+        if (wst != SIO_OK) {
+            sio_owned_dependent_rule_free(&owned);
+            sio_error_set(err, wst, "Out of memory copying write key for rule '%s'", desc->id);
+            return wst;
         }
     }
     if (desc->user_data && desc->clone_user_data) {
         owned.user_data = desc->clone_user_data(desc->user_data);
         if (!owned.user_data) {
             sio_owned_dependent_rule_free(&owned);
+            sio_error_set(err, SIO_ERR_OOM, "Out of memory cloning user_data for rule '%s'", desc->id);
             return SIO_ERR_OOM;
         }
-    } else {
+        owned.clone_user_data = desc->clone_user_data;
+        owned.destroy_user_data = desc->destroy_user_data;
+    } else if (desc->user_data) {
+        /* Both hooks are NULL: borrowed, non-owning user_data. */
         owned.user_data = desc->user_data;
     }
 
@@ -880,6 +989,7 @@ sio_status_t sio_world_config_add_dependent_rule(
             cfg->dependent_rules, new_cap * sizeof(sio_owned_dependent_rule_t));
         if (!arr) {
             sio_owned_dependent_rule_free(&owned);
+            sio_error_set(err, SIO_ERR_OOM, "Out of memory growing dependent rule array");
             return SIO_ERR_OOM;
         }
         cfg->dependent_rules = arr;
@@ -897,23 +1007,34 @@ sio_status_t sio_world_config_add_invariant(
         sio_error_set(err, SIO_ERR_INVALID_ARG, "Invalid sio_invariant_desc_t");
         return SIO_ERR_INVALID_ARG;
     }
+    if (!user_data_hooks_valid(desc->user_data, desc->clone_user_data, desc->destroy_user_data)) {
+        sio_error_set(
+            err,
+            SIO_ERR_INVALID_ARG,
+            "Invariant '%s': user_data requires both clone_user_data and destroy_user_data",
+            desc->id);
+        return SIO_ERR_INVALID_ARG;
+    }
 
     sio_owned_invariant_t owned;
     memset(&owned, 0, sizeof(owned));
     owned.id = sio_strdup(desc->id);
     if (!owned.id) {
+        sio_error_set(err, SIO_ERR_OOM, "Out of memory copying invariant id");
         return SIO_ERR_OOM;
     }
     owned.check = desc->check;
-    owned.clone_user_data = desc->clone_user_data;
-    owned.destroy_user_data = desc->destroy_user_data;
     if (desc->user_data && desc->clone_user_data) {
         owned.user_data = desc->clone_user_data(desc->user_data);
         if (!owned.user_data) {
             sio_owned_invariant_free(&owned);
+            sio_error_set(err, SIO_ERR_OOM, "Out of memory cloning user_data for invariant '%s'", desc->id);
             return SIO_ERR_OOM;
         }
-    } else {
+        owned.clone_user_data = desc->clone_user_data;
+        owned.destroy_user_data = desc->destroy_user_data;
+    } else if (desc->user_data) {
+        /* Both hooks are NULL: borrowed, non-owning user_data. */
         owned.user_data = desc->user_data;
     }
 
@@ -923,6 +1044,7 @@ sio_status_t sio_world_config_add_invariant(
             (sio_owned_invariant_t *)realloc(cfg->invariants, new_cap * sizeof(sio_owned_invariant_t));
         if (!arr) {
             sio_owned_invariant_free(&owned);
+            sio_error_set(err, SIO_ERR_OOM, "Out of memory growing invariant array");
             return SIO_ERR_OOM;
         }
         cfg->invariants = arr;
@@ -933,6 +1055,7 @@ sio_status_t sio_world_config_add_invariant(
 }
 
 /* JSON config parsing helpers */
+
 static sio_status_t parse_string_list_cjson(
     const cJSON *j,
     const char *field_name,
@@ -944,7 +1067,11 @@ static sio_status_t parse_string_list_cjson(
             sio_error_set(err, SIO_ERR_JSON_PARSE, "Field '%s' cannot be empty", field_name);
             return SIO_ERR_JSON_PARSE;
         }
-        return sio_str_list_push(out, j->valuestring);
+        const sio_status_t st = sio_str_list_push(out, j->valuestring);
+        if (st != SIO_OK) {
+            sio_error_set(err, st, "Out of memory copying field '%s'", field_name);
+        }
+        return st;
     }
     if (!cJSON_IsArray(j)) {
         sio_error_set(err, SIO_ERR_JSON_PARSE, "Field '%s' must be string or array", field_name);
@@ -957,9 +1084,11 @@ static sio_status_t parse_string_list_cjson(
             sio_error_set(err, SIO_ERR_JSON_PARSE, "Field '%s' items must be non-empty strings", field_name);
             return SIO_ERR_JSON_PARSE;
         }
-        if (sio_str_list_push(out, item->valuestring) != SIO_OK) {
+        const sio_status_t st = sio_str_list_push(out, item->valuestring);
+        if (st != SIO_OK) {
             sio_str_list_free(out);
-            return SIO_ERR_OOM;
+            sio_error_set(err, st, "Out of memory copying field '%s' item", field_name);
+            return st;
         }
     }
     return SIO_OK;
@@ -968,6 +1097,7 @@ static sio_status_t parse_string_list_cjson(
 static sio_status_t parse_decl_program(const cJSON *rj, decl_program_t **out_prog, sio_error_t *err) {
     decl_program_t *prog = (decl_program_t *)calloc(1, sizeof(decl_program_t));
     if (!prog) {
+        sio_error_set(err, SIO_ERR_OOM, "Out of memory allocating rule program");
         return SIO_ERR_OOM;
     }
 
@@ -983,6 +1113,7 @@ static sio_status_t parse_decl_program(const cJSON *rj, decl_program_t **out_pro
             prog->conditions = (decl_cond_t *)calloc(n, sizeof(decl_cond_t));
             if (!prog->conditions) {
                 decl_program_free(prog);
+                sio_error_set(err, SIO_ERR_OOM, "Out of memory allocating rule conditions");
                 return SIO_ERR_OOM;
             }
         }
@@ -990,7 +1121,8 @@ static sio_status_t parse_decl_program(const cJSON *rj, decl_program_t **out_pro
         cJSON_ArrayForEach(item, when_j) {
             const cJSON *op_j = cJSON_GetObjectItemCaseSensitive(item, "op");
             const cJSON *key_j = cJSON_GetObjectItemCaseSensitive(item, "key");
-            if (!cJSON_IsObject(item) || !cJSON_IsString(op_j) || !cJSON_IsString(key_j) ||
+            if (!cJSON_IsObject(item) || !cJSON_IsString(op_j) || !op_j->valuestring ||
+                op_j->valuestring[0] == '\0' || !cJSON_IsString(key_j) || !key_j->valuestring ||
                 key_j->valuestring[0] == '\0') {
                 decl_program_free(prog);
                 sio_error_set(err, SIO_ERR_JSON_PARSE, "Each 'when' entry requires non-empty string 'op' and 'key'");
@@ -1004,6 +1136,9 @@ static sio_status_t parse_decl_program(const cJSON *rj, decl_program_t **out_pro
                 strcmp(op_str, "payload_equals") == 0 || strcmp(op_str, "equals") == 0 ||
                 strcmp(op_str, "not_equals") == 0 || strcmp(op_str, "gt") == 0 ||
                 strcmp(op_str, "gte") == 0 || strcmp(op_str, "lt") == 0 || strcmp(op_str, "lte") == 0;
+            const bool numeric_cmp_op =
+                strcmp(op_str, "gt") == 0 || strcmp(op_str, "gte") == 0 ||
+                strcmp(op_str, "lt") == 0 || strcmp(op_str, "lte") == 0;
             if (!no_val_op && !needs_val_op) {
                 decl_program_free(prog);
                 sio_error_set(err, SIO_ERR_JSON_PARSE, "Unknown condition operator '%s'", op_str);
@@ -1014,6 +1149,7 @@ static sio_status_t parse_decl_program(const cJSON *rj, decl_program_t **out_pro
             c->key = sio_strdup(key_j->valuestring);
             if (!c->op || !c->key) {
                 decl_program_free(prog);
+                sio_error_set(err, SIO_ERR_OOM, "Out of memory copying condition operator/key");
                 return SIO_ERR_OOM;
             }
             const cJSON *val_j = cJSON_GetObjectItemCaseSensitive(item, "value");
@@ -1024,8 +1160,16 @@ static sio_status_t parse_decl_program(const cJSON *rj, decl_program_t **out_pro
             }
             if (val_j) {
                 c->has_value = true;
-                if (sio_value_from_cjson(val_j, &c->value, err) != SIO_OK) {
+                const sio_status_t vst = sio_value_from_cjson(val_j, &c->value, err);
+                if (vst != SIO_OK) {
                     decl_program_free(prog);
+                    return vst;
+                }
+                /* Ordering comparisons only make sense on numeric operands; a
+                 * tagged typed value that decodes to INT/DOUBLE is accepted. */
+                if (numeric_cmp_op && c->value.kind != SIO_VAL_INT && c->value.kind != SIO_VAL_DOUBLE) {
+                    decl_program_free(prog);
+                    sio_error_set(err, SIO_ERR_JSON_PARSE, "Condition '%s' requires numeric 'value'", op_str);
                     return SIO_ERR_JSON_PARSE;
                 }
             }
@@ -1044,15 +1188,17 @@ static sio_status_t parse_decl_program(const cJSON *rj, decl_program_t **out_pro
             prog->actions = (decl_action_t *)calloc(n, sizeof(decl_action_t));
             if (!prog->actions) {
                 decl_program_free(prog);
+                sio_error_set(err, SIO_ERR_OOM, "Out of memory allocating rule actions");
                 return SIO_ERR_OOM;
             }
         }
         const cJSON *item = NULL;
         cJSON_ArrayForEach(item, act_j) {
             const cJSON *op_j = cJSON_GetObjectItemCaseSensitive(item, "op");
-            if (!cJSON_IsObject(item) || !cJSON_IsString(op_j)) {
+            if (!cJSON_IsObject(item) || !cJSON_IsString(op_j) || !op_j->valuestring ||
+                op_j->valuestring[0] == '\0') {
                 decl_program_free(prog);
-                sio_error_set(err, SIO_ERR_JSON_PARSE, "Each action requires string 'op'");
+                sio_error_set(err, SIO_ERR_JSON_PARSE, "Each action requires non-empty string 'op'");
                 return SIO_ERR_JSON_PARSE;
             }
             decl_action_t *a = &prog->actions[prog->action_count++];
@@ -1060,19 +1206,44 @@ static sio_status_t parse_decl_program(const cJSON *rj, decl_program_t **out_pro
             a->step = 1;
             if (!a->op) {
                 decl_program_free(prog);
+                sio_error_set(err, SIO_ERR_OOM, "Out of memory copying action operator");
                 return SIO_ERR_OOM;
+            }
+            /* 'by' belongs to 'increment', but any action carrying it is still
+             * validated so malformed values cannot pass through unnoticed. */
+            const cJSON *by_j = cJSON_GetObjectItemCaseSensitive(item, "by");
+            if (by_j) {
+                sio_value_t by_value = sio_value_null();
+                const sio_status_t bst = sio_value_from_cjson(by_j, &by_value, err);
+                if (bst != SIO_OK) {
+                    decl_program_free(prog);
+                    return bst;
+                }
+                if (by_value.kind != SIO_VAL_INT) {
+                    sio_value_free(&by_value);
+                    decl_program_free(prog);
+                    sio_error_set(
+                        err,
+                        SIO_ERR_JSON_PARSE,
+                        "Action 'by' must be an integer (use a typed i64 value beyond 2^53)");
+                    return SIO_ERR_JSON_PARSE;
+                }
+                a->step = by_value.as.int_val;
+                sio_value_free(&by_value);
             }
             if (strcmp(a->op, "fail") == 0) {
                 const cJSON *rs_j = cJSON_GetObjectItemCaseSensitive(item, "reason");
-                a->reason = sio_strdup(cJSON_IsString(rs_j) ? rs_j->valuestring : "declarative rule rejected");
+                a->reason = sio_strdup(
+                    cJSON_IsString(rs_j) && rs_j->valuestring ? rs_j->valuestring : "declarative rule rejected");
                 if (!a->reason) {
                     decl_program_free(prog);
+                    sio_error_set(err, SIO_ERR_OOM, "Out of memory copying action reason");
                     return SIO_ERR_OOM;
                 }
             } else if (strcmp(a->op, "erase") == 0 || strcmp(a->op, "toggle") == 0 ||
                        strcmp(a->op, "increment") == 0 || strcmp(a->op, "set") == 0) {
                 const cJSON *key_j = cJSON_GetObjectItemCaseSensitive(item, "key");
-                if (!cJSON_IsString(key_j) || key_j->valuestring[0] == '\0') {
+                if (!cJSON_IsString(key_j) || !key_j->valuestring || key_j->valuestring[0] == '\0') {
                     sio_error_set(
                         err, SIO_ERR_JSON_PARSE, "Action '%s' requires non-empty string 'key'", op_j->valuestring);
                     decl_program_free(prog);
@@ -1081,11 +1252,12 @@ static sio_status_t parse_decl_program(const cJSON *rj, decl_program_t **out_pro
                 a->key = sio_strdup(key_j->valuestring);
                 if (!a->key) {
                     decl_program_free(prog);
+                    sio_error_set(err, SIO_ERR_OOM, "Out of memory copying action key");
                     return SIO_ERR_OOM;
                 }
                 const cJSON *fk_j = cJSON_GetObjectItemCaseSensitive(item, "from_key");
                 if (fk_j) {
-                    if (!cJSON_IsString(fk_j) || fk_j->valuestring[0] == '\0') {
+                    if (!cJSON_IsString(fk_j) || !fk_j->valuestring || fk_j->valuestring[0] == '\0') {
                         decl_program_free(prog);
                         sio_error_set(err, SIO_ERR_JSON_PARSE, "Action 'from_key' must be a non-empty string");
                         return SIO_ERR_JSON_PARSE;
@@ -1093,12 +1265,13 @@ static sio_status_t parse_decl_program(const cJSON *rj, decl_program_t **out_pro
                     a->from_key = sio_strdup(fk_j->valuestring);
                     if (!a->from_key) {
                         decl_program_free(prog);
+                        sio_error_set(err, SIO_ERR_OOM, "Out of memory copying action from_key");
                         return SIO_ERR_OOM;
                     }
                 }
                 const cJSON *fp_j = cJSON_GetObjectItemCaseSensitive(item, "from_payload");
                 if (fp_j) {
-                    if (!cJSON_IsString(fp_j) || fp_j->valuestring[0] == '\0') {
+                    if (!cJSON_IsString(fp_j) || !fp_j->valuestring || fp_j->valuestring[0] == '\0') {
                         decl_program_free(prog);
                         sio_error_set(err, SIO_ERR_JSON_PARSE, "Action 'from_payload' must be a non-empty string");
                         return SIO_ERR_JSON_PARSE;
@@ -1106,15 +1279,17 @@ static sio_status_t parse_decl_program(const cJSON *rj, decl_program_t **out_pro
                     a->from_payload = sio_strdup(fp_j->valuestring);
                     if (!a->from_payload) {
                         decl_program_free(prog);
+                        sio_error_set(err, SIO_ERR_OOM, "Out of memory copying action from_payload");
                         return SIO_ERR_OOM;
                     }
                 }
                 const cJSON *val_j = cJSON_GetObjectItemCaseSensitive(item, "value");
                 if (val_j) {
                     a->has_value = true;
-                    if (sio_value_from_cjson(val_j, &a->value, err) != SIO_OK) {
+                    const sio_status_t vst = sio_value_from_cjson(val_j, &a->value, err);
+                    if (vst != SIO_OK) {
                         decl_program_free(prog);
-                        return SIO_ERR_JSON_PARSE;
+                        return vst;
                     }
                 }
                 if (strcmp(a->op, "set") == 0 && !a->has_value && !a->from_key && !a->from_payload) {
@@ -1122,15 +1297,6 @@ static sio_status_t parse_decl_program(const cJSON *rj, decl_program_t **out_pro
                     sio_error_set(
                         err, SIO_ERR_JSON_PARSE, "Action 'set' requires 'value', 'from_key', or 'from_payload'");
                     return SIO_ERR_JSON_PARSE;
-                }
-                const cJSON *by_j = cJSON_GetObjectItemCaseSensitive(item, "by");
-                if (by_j) {
-                    if (!cJSON_IsNumber(by_j)) {
-                        decl_program_free(prog);
-                        sio_error_set(err, SIO_ERR_JSON_PARSE, "Action 'by' must be numeric");
-                        return SIO_ERR_JSON_PARSE;
-                    }
-                    a->step = (int64_t)by_j->valuedouble;
                 }
             } else {
                 sio_error_set(err, SIO_ERR_JSON_PARSE, "Unknown action operator '%s'", op_j->valuestring);
@@ -1152,39 +1318,76 @@ static sio_status_t parse_decl_program(const cJSON *rj, decl_program_t **out_pro
             prog->emits = (decl_emit_t *)calloc(n, sizeof(decl_emit_t));
             if (!prog->emits) {
                 decl_program_free(prog);
+                sio_error_set(err, SIO_ERR_OOM, "Out of memory allocating rule emits");
                 return SIO_ERR_OOM;
             }
         }
         const cJSON *item = NULL;
         cJSON_ArrayForEach(item, emit_j) {
             const cJSON *type_j = cJSON_GetObjectItemCaseSensitive(item, "type");
-            if (!cJSON_IsObject(item) || !cJSON_IsString(type_j) || type_j->valuestring[0] == '\0') {
+            if (!cJSON_IsObject(item) || !cJSON_IsString(type_j) || !type_j->valuestring ||
+                type_j->valuestring[0] == '\0') {
                 decl_program_free(prog);
                 sio_error_set(err, SIO_ERR_JSON_PARSE, "Each 'emit' requires non-empty string 'type'");
                 return SIO_ERR_JSON_PARSE;
             }
             decl_emit_t *em = &prog->emits[prog->emit_count++];
-            em->type = sio_strdup(type_j->valuestring);
             sio_kv_map_init(&em->payload);
+            em->type = sio_strdup(type_j->valuestring);
+            if (!em->type) {
+                decl_program_free(prog);
+                sio_error_set(err, SIO_ERR_OOM, "Out of memory copying emit type");
+                return SIO_ERR_OOM;
+            }
             const cJSON *pj = cJSON_GetObjectItemCaseSensitive(item, "payload");
             if (pj && !cJSON_IsNull(pj)) {
-                if (sio_kv_map_from_cjson(pj, &em->payload, err) != SIO_OK) {
+                const sio_status_t pst = sio_kv_map_from_cjson(pj, &em->payload, err);
+                if (pst != SIO_OK) {
                     decl_program_free(prog);
-                    return SIO_ERR_JSON_PARSE;
+                    return pst;
                 }
             }
             const cJSON *pfk = cJSON_GetObjectItemCaseSensitive(item, "payload_from_key");
-            if (pfk && cJSON_IsObject(pfk)) {
+            if (pfk) {
+                if (!cJSON_IsObject(pfk)) {
+                    decl_program_free(prog);
+                    sio_error_set(err, SIO_ERR_JSON_PARSE, "Emit 'payload_from_key' must be an object");
+                    return SIO_ERR_JSON_PARSE;
+                }
                 const size_t bn = (size_t)cJSON_GetArraySize(pfk);
                 if (bn > 0) {
                     em->bindings = (decl_payload_bind_t *)calloc(bn, sizeof(decl_payload_bind_t));
+                    if (!em->bindings) {
+                        decl_program_free(prog);
+                        sio_error_set(
+                            err, SIO_ERR_OOM, "Out of memory allocating 'payload_from_key' bindings");
+                        return SIO_ERR_OOM;
+                    }
                 }
                 const cJSON *b = NULL;
                 cJSON_ArrayForEach(b, pfk) {
-                    if (cJSON_IsString(b) && b->string) {
-                        em->bindings[em->binding_count].out_field = sio_strdup(b->string);
-                        em->bindings[em->binding_count].state_key = sio_strdup(b->valuestring);
-                        em->binding_count++;
+                    if (!cJSON_IsString(b) || !b->valuestring || b->valuestring[0] == '\0' ||
+                        !b->string || b->string[0] == '\0') {
+                        decl_program_free(prog);
+                        sio_error_set(
+                            err,
+                            SIO_ERR_JSON_PARSE,
+                            "Emit 'payload_from_key' must map non-empty field names to non-empty strings");
+                        return SIO_ERR_JSON_PARSE;
+                    }
+                    const size_t bi = em->binding_count;
+                    em->bindings[bi].out_field = sio_strdup(b->string);
+                    em->bindings[bi].state_key = sio_strdup(b->valuestring);
+                    /* Count the slot before checking so decl_program_free can
+                     * release whichever of the two copies succeeded. */
+                    em->binding_count = bi + 1;
+                    if (!em->bindings[bi].out_field || !em->bindings[bi].state_key) {
+                        decl_program_free(prog);
+                        sio_error_set(
+                            err,
+                            SIO_ERR_OOM,
+                            "Out of memory copying 'payload_from_key' binding");
+                        return SIO_ERR_OOM;
                     }
                 }
             }
@@ -1210,7 +1413,7 @@ sio_status_t sio_world_config_from_json_string(
     }
     *out_cfg = NULL;
 
-    cJSON *root = cJSON_Parse(json_text);
+    cJSON *root = cJSON_ParseWithOpts(json_text, NULL, true);
     if (!root || !cJSON_IsObject(root)) {
         cJSON_Delete(root);
         sio_error_set(err, SIO_ERR_JSON_PARSE, "Invalid WorldConfig JSON");
@@ -1220,12 +1423,13 @@ sio_status_t sio_world_config_from_json_string(
     sio_world_config_t *cfg = sio_world_config_create();
     if (!cfg) {
         cJSON_Delete(root);
+        sio_error_set(err, SIO_ERR_OOM, "Out of memory creating WorldConfig");
         return SIO_ERR_OOM;
     }
 
     const cJSON *cp_j = cJSON_GetObjectItemCaseSensitive(root, "conflict_policy");
     if (cp_j) {
-        if (!cJSON_IsString(cp_j)) {
+        if (!cJSON_IsString(cp_j) || !cp_j->valuestring) {
             sio_world_config_destroy(cfg);
             cJSON_Delete(root);
             sio_error_set(err, SIO_ERR_JSON_PARSE, "'conflict_policy' must be a string");
@@ -1247,14 +1451,16 @@ sio_status_t sio_world_config_from_json_string(
     if (ds_j && !cJSON_IsNull(ds_j)) {
         sio_kv_map_t defaults;
         sio_kv_map_init(&defaults);
-        if (sio_kv_map_from_cjson(ds_j, &defaults, err) != SIO_OK ||
-            sio_world_config_set_default_state(cfg, &defaults, err) != SIO_OK) {
-            sio_kv_map_free(&defaults);
-            sio_world_config_destroy(cfg);
-            cJSON_Delete(root);
-            return SIO_ERR_JSON_PARSE;
+        sio_status_t dst = sio_kv_map_from_cjson(ds_j, &defaults, err);
+        if (dst == SIO_OK) {
+            dst = sio_world_config_set_default_state(cfg, &defaults, err);
         }
         sio_kv_map_free(&defaults);
+        if (dst != SIO_OK) {
+            sio_world_config_destroy(cfg);
+            cJSON_Delete(root);
+            return dst;
+        }
     }
 
     const cJSON *rules_j = cJSON_GetObjectItemCaseSensitive(root, "rules");
@@ -1269,8 +1475,9 @@ sio_status_t sio_world_config_from_json_string(
         cJSON_ArrayForEach(rj, rules_j) {
             const cJSON *id_j = cJSON_GetObjectItemCaseSensitive(rj, "id");
             const cJSON *kind_j = cJSON_GetObjectItemCaseSensitive(rj, "kind");
-            if (!cJSON_IsObject(rj) || !cJSON_IsString(id_j) || id_j->valuestring[0] == '\0' ||
-                !cJSON_IsString(kind_j)) {
+            if (!cJSON_IsObject(rj) || !cJSON_IsString(id_j) || !id_j->valuestring ||
+                id_j->valuestring[0] == '\0' || !cJSON_IsString(kind_j) || !kind_j->valuestring ||
+                kind_j->valuestring[0] == '\0') {
                 sio_world_config_destroy(cfg);
                 cJSON_Delete(root);
                 sio_error_set(err, SIO_ERR_JSON_PARSE, "Rule requires non-empty string 'id' and 'kind'");
@@ -1278,26 +1485,55 @@ sio_status_t sio_world_config_from_json_string(
             }
             const char *id = id_j->valuestring;
             const char *kind = kind_j->valuestring;
+            const bool kind_is_input = strcmp(kind, "input") == 0;
+            const bool kind_is_dependent = strcmp(kind, "dependent") == 0;
+            if (!kind_is_input && !kind_is_dependent) {
+                sio_error_set(err, SIO_ERR_JSON_PARSE, "Unknown rule kind '%s'", kind);
+                sio_world_config_destroy(cfg);
+                cJSON_Delete(root);
+                return SIO_ERR_JSON_PARSE;
+            }
+
+            bool enabled = true;
             const cJSON *en_j = cJSON_GetObjectItemCaseSensitive(rj, "enabled");
-            const bool enabled = en_j ? cJSON_IsTrue(en_j) : true;
+            if (en_j) {
+                if (!cJSON_IsBool(en_j)) {
+                    sio_error_set(err, SIO_ERR_JSON_PARSE, "Rule '%s' field 'enabled' must be a boolean", id);
+                    sio_world_config_destroy(cfg);
+                    cJSON_Delete(root);
+                    return SIO_ERR_JSON_PARSE;
+                }
+                enabled = cJSON_IsTrue(en_j);
+            }
 
             const cJSON *handler_j = cJSON_GetObjectItemCaseSensitive(rj, "handler");
             if (handler_j) {
-                if (!cJSON_IsString(handler_j)) {
+                if (!cJSON_IsString(handler_j) || !handler_j->valuestring || handler_j->valuestring[0] == '\0') {
                     sio_world_config_destroy(cfg);
                     cJSON_Delete(root);
-                    sio_error_set(err, SIO_ERR_JSON_PARSE, "Rule 'handler' must be a string");
+                    sio_error_set(err, SIO_ERR_JSON_PARSE, "Rule 'handler' must be a non-empty string");
                     return SIO_ERR_JSON_PARSE;
                 }
                 const cJSON *params_j = cJSON_GetObjectItemCaseSensitive(rj, "params");
-                char *params_str = params_j ? cJSON_PrintUnformatted(params_j) : sio_strdup("{}");
+                char *params_str = NULL;
+                if (params_j) {
+                    params_str = cJSON_PrintUnformatted(params_j);
+                } else {
+                    params_str = sio_strdup("{}");
+                }
+                if (!params_str) {
+                    sio_world_config_destroy(cfg);
+                    cJSON_Delete(root);
+                    sio_error_set(err, SIO_ERR_OOM, "Out of memory serializing rule 'params'");
+                    return SIO_ERR_OOM;
+                }
                 sio_status_t fst = SIO_ERR_NOT_FOUND;
-                if (strcmp(kind, "input") == 0 && registry_or_null) {
+                if (kind_is_input && registry_or_null) {
                     for (size_t fi = 0; fi < registry_or_null->input_count; ++fi) {
                         if (strcmp(registry_or_null->input_factories[fi].handler_name, handler_j->valuestring) == 0) {
                             fst = registry_or_null->input_factories[fi].factory(
                                 id,
-                                params_str ? params_str : "{}",
+                                params_str,
                                 cfg,
                                 enabled,
                                 registry_or_null->input_factories[fi].user_data,
@@ -1305,12 +1541,12 @@ sio_status_t sio_world_config_from_json_string(
                             break;
                         }
                     }
-                } else if (strcmp(kind, "dependent") == 0 && registry_or_null) {
+                } else if (kind_is_dependent && registry_or_null) {
                     for (size_t fi = 0; fi < registry_or_null->dependent_count; ++fi) {
                         if (strcmp(registry_or_null->dependent_factories[fi].handler_name, handler_j->valuestring) == 0) {
                             fst = registry_or_null->dependent_factories[fi].factory(
                                 id,
-                                params_str ? params_str : "{}",
+                                params_str,
                                 cfg,
                                 enabled,
                                 registry_or_null->dependent_factories[fi].user_data,
@@ -1346,14 +1582,17 @@ sio_status_t sio_world_config_from_json_string(
             sio_str_list_t writes_list;
             sio_str_list_init(&writes_list);
             const cJSON *wj = cJSON_GetObjectItemCaseSensitive(rj, "writes");
-            if (wj && parse_string_list_cjson(wj, "writes", &writes_list, err) != SIO_OK) {
-                decl_program_free(prog);
-                sio_world_config_destroy(cfg);
-                cJSON_Delete(root);
-                return SIO_ERR_JSON_PARSE;
+            if (wj) {
+                const sio_status_t wst = parse_string_list_cjson(wj, "writes", &writes_list, err);
+                if (wst != SIO_OK) {
+                    decl_program_free(prog);
+                    sio_world_config_destroy(cfg);
+                    cJSON_Delete(root);
+                    return wst;
+                }
             }
 
-            if (strcmp(kind, "input") == 0) {
+            if (kind_is_input) {
                 const cJSON *on_in = cJSON_GetObjectItemCaseSensitive(rj, "on_input");
                 if (!on_in) {
                     sio_error_set(err, SIO_ERR_JSON_PARSE, "Input rule '%s' requires 'on_input'", id);
@@ -1365,7 +1604,17 @@ sio_status_t sio_world_config_from_json_string(
                 }
                 sio_str_list_t trig_list;
                 sio_str_list_init(&trig_list);
-                if (parse_string_list_cjson(on_in, "on_input", &trig_list, err) != SIO_OK || trig_list.count == 0) {
+                const sio_status_t tst = parse_string_list_cjson(on_in, "on_input", &trig_list, err);
+                if (tst != SIO_OK) {
+                    sio_str_list_free(&trig_list);
+                    sio_str_list_free(&writes_list);
+                    decl_program_free(prog);
+                    sio_world_config_destroy(cfg);
+                    cJSON_Delete(root);
+                    return tst;
+                }
+                if (trig_list.count == 0) {
+                    sio_error_set(err, SIO_ERR_JSON_PARSE, "Input rule '%s' requires at least one 'on_input'", id);
                     sio_str_list_free(&trig_list);
                     sio_str_list_free(&writes_list);
                     decl_program_free(prog);
@@ -1394,7 +1643,7 @@ sio_status_t sio_world_config_from_json_string(
                     cJSON_Delete(root);
                     return ast;
                 }
-            } else if (strcmp(kind, "dependent") == 0) {
+            } else if (kind_is_dependent) {
                 const cJSON *dep_j = cJSON_GetObjectItemCaseSensitive(rj, "depends_on");
                 if (!dep_j) {
                     sio_error_set(err, SIO_ERR_JSON_PARSE, "Dependent rule '%s' requires 'depends_on'", id);
@@ -1406,7 +1655,18 @@ sio_status_t sio_world_config_from_json_string(
                 }
                 sio_str_list_t dep_list;
                 sio_str_list_init(&dep_list);
-                if (parse_string_list_cjson(dep_j, "depends_on", &dep_list, err) != SIO_OK || dep_list.count == 0) {
+                const sio_status_t dst = parse_string_list_cjson(dep_j, "depends_on", &dep_list, err);
+                if (dst != SIO_OK) {
+                    sio_str_list_free(&dep_list);
+                    sio_str_list_free(&writes_list);
+                    decl_program_free(prog);
+                    sio_world_config_destroy(cfg);
+                    cJSON_Delete(root);
+                    return dst;
+                }
+                if (dep_list.count == 0) {
+                    sio_error_set(
+                        err, SIO_ERR_JSON_PARSE, "Dependent rule '%s' requires at least one 'depends_on'", id);
                     sio_str_list_free(&dep_list);
                     sio_str_list_free(&writes_list);
                     decl_program_free(prog);
@@ -1459,16 +1719,20 @@ sio_status_t sio_world_config_from_json_string(
             const cJSON *id_j = cJSON_GetObjectItemCaseSensitive(ij, "id");
             const cJSON *key_j = cJSON_GetObjectItemCaseSensitive(ij, "key");
             const cJSON *op_j = cJSON_GetObjectItemCaseSensitive(ij, "op");
-            if (!cJSON_IsObject(ij) || !cJSON_IsString(id_j) || !cJSON_IsString(key_j) || !cJSON_IsString(op_j)) {
+            if (!cJSON_IsObject(ij) || !cJSON_IsString(id_j) || !id_j->valuestring ||
+                id_j->valuestring[0] == '\0' || !cJSON_IsString(key_j) || !key_j->valuestring ||
+                key_j->valuestring[0] == '\0' || !cJSON_IsString(op_j) || !op_j->valuestring ||
+                op_j->valuestring[0] == '\0') {
                 sio_world_config_destroy(cfg);
                 cJSON_Delete(root);
-                sio_error_set(err, SIO_ERR_JSON_PARSE, "Invariant requires string 'id', 'key', 'op'");
+                sio_error_set(err, SIO_ERR_JSON_PARSE, "Invariant requires non-empty string 'id', 'key', 'op'");
                 return SIO_ERR_JSON_PARSE;
             }
             decl_invariant_ctx_t *ctx = (decl_invariant_ctx_t *)calloc(1, sizeof(decl_invariant_ctx_t));
             if (!ctx) {
                 sio_world_config_destroy(cfg);
                 cJSON_Delete(root);
+                sio_error_set(err, SIO_ERR_OOM, "Out of memory allocating invariant context");
                 return SIO_ERR_OOM;
             }
             ctx->key = sio_strdup(key_j->valuestring);
@@ -1477,27 +1741,38 @@ sio_status_t sio_world_config_from_json_string(
                 decl_invariant_free(ctx);
                 sio_world_config_destroy(cfg);
                 cJSON_Delete(root);
+                sio_error_set(err, SIO_ERR_OOM, "Out of memory copying invariant key/op");
                 return SIO_ERR_OOM;
             }
             if (strcmp(ctx->op, "between") == 0) {
                 const cJSON *min_j = cJSON_GetObjectItemCaseSensitive(ij, "min");
                 const cJSON *max_j = cJSON_GetObjectItemCaseSensitive(ij, "max");
-                if (!cJSON_IsNumber(min_j) || !cJSON_IsNumber(max_j)) {
+                if (!cJSON_IsNumber(min_j) || !cJSON_IsNumber(max_j) ||
+                    !isfinite(min_j->valuedouble) || !isfinite(max_j->valuedouble)) {
                     decl_invariant_free(ctx);
                     sio_world_config_destroy(cfg);
                     cJSON_Delete(root);
-                    sio_error_set(err, SIO_ERR_JSON_PARSE, "Invariant 'between' requires 'min' and 'max'");
+                    sio_error_set(
+                        err, SIO_ERR_JSON_PARSE, "Invariant 'between' requires finite numeric 'min' and 'max'");
                     return SIO_ERR_JSON_PARSE;
                 }
                 ctx->min_val = min_j->valuedouble;
                 ctx->max_val = max_j->valuedouble;
             } else if (strcmp(ctx->op, "equals") == 0 || strcmp(ctx->op, "not_equals") == 0) {
                 const cJSON *val_j = cJSON_GetObjectItemCaseSensitive(ij, "value");
-                if (!val_j || sio_value_from_cjson(val_j, &ctx->expected, err) != SIO_OK) {
+                if (!val_j) {
+                    sio_error_set(err, SIO_ERR_JSON_PARSE, "Invariant '%s' requires 'value'", op_j->valuestring);
                     decl_invariant_free(ctx);
                     sio_world_config_destroy(cfg);
                     cJSON_Delete(root);
                     return SIO_ERR_JSON_PARSE;
+                }
+                const sio_status_t vst = sio_value_from_cjson(val_j, &ctx->expected, err);
+                if (vst != SIO_OK) {
+                    decl_invariant_free(ctx);
+                    sio_world_config_destroy(cfg);
+                    cJSON_Delete(root);
+                    return vst;
                 }
             } else if (strcmp(ctx->op, "exists") != 0) {
                 sio_error_set(err, SIO_ERR_JSON_PARSE, "Unknown invariant operator '%s'", op_j->valuestring);

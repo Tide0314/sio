@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(sio VERSION 0.1.0 LANGUAGES C)
+project(sio VERSION 0.2.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -142,7 +142,15 @@ if(BUILD_TESTING AND SIO_BUILD_TESTS)
         concurrent_evolution
         static_world_zero_malloc
         persistence_checkpoint_wal
+        callback_lifecycle
+        value_roundtrip_exact
+        map_alias_safety
+        same_rule_overwrite_conflict
+        persistence_resume_and_rotation
+        config_validation_hardening
+        static_world_hardening
     )
         add_test(NAME sio.${test_case} COMMAND sio_tests --case=${test_case})
+        set_tests_properties(sio.${test_case} PROPERTIES TIMEOUT 30)
     endforeach()
 endif()

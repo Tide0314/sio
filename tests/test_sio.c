@@ -10,8 +10,10 @@
 #include "smart_light_world.h"
 
 #include <fcntl.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -46,6 +48,14 @@
             exit(1);                                                                             \
         }                                                                                        \
     } while (0)
+
+static void test_temp_path(char *buf, size_t cap, const char *tag) {
+    const char *dir = getenv("SIO_TEST_TMPDIR");
+    if (!dir || dir[0] == '\0') {
+        dir = "/tmp";
+    }
+    snprintf(buf, cap, "%s/sio_%s_%ld.tmp", dir, tag, (long)getpid());
+}
 
 typedef struct {
     sio_output_t *items;
@@ -1511,9 +1521,8 @@ static void test_static_world_zero_malloc(void) {
 /* 16. Crash-safe Persistence (Atomic Checkpoint + WAL + Truncated-Tail Power Loss Recovery) */
 static void test_persistence_checkpoint_wal(void) {
     char ckpt_path[128], wal_path[128];
-    const long pid = (long)getpid();
-    snprintf(ckpt_path, sizeof(ckpt_path), "/tmp/sio_test_%ld.ckpt", pid);
-    snprintf(wal_path, sizeof(wal_path), "/tmp/sio_test_%ld.wal", pid);
+    test_temp_path(ckpt_path, sizeof(ckpt_path), "ckpt");
+    test_temp_path(wal_path, sizeof(wal_path), "wal");
     (void)unlink(ckpt_path);
     (void)unlink(wal_path);
 
@@ -1549,7 +1558,7 @@ static void test_persistence_checkpoint_wal(void) {
     /* Simulate mid-write power loss at EOF of WAL (partial SIOW header + payload bytes) */
     const int wfd = open(wal_path, O_WRONLY | O_APPEND);
     SIO_ASSERT(wfd >= 0);
-    const uint8_t partial_tail[12] = {'S', 'I', 'O', 'W', 1, 0, 0, 0, 50, 0, 0, 0};
+    const uint8_t partial_tail[12] = {'S', 'I', 'O', 'W', 2, 0, 0, 0, 50, 0, 0, 0};
     SIO_ASSERT(write(wfd, partial_tail, sizeof(partial_tail)) == (ssize_t)sizeof(partial_tail));
     close(wfd);
 
@@ -1574,7 +1583,9 @@ static void test_persistence_checkpoint_wal(void) {
     const int cfd = open(wal_path, O_WRONLY);
     SIO_ASSERT(cfd >= 0);
     const uint8_t corrupt_byte = 0xFFU;
-    SIO_ASSERT(lseek(cfd, 20, SEEK_SET) == 20);
+    /* Byte 40 is inside the first record's payload (after its 32-byte header),
+       so this must be detected by the CRC branch, not by sequence validation. */
+    SIO_ASSERT(lseek(cfd, 40, SEEK_SET) == 40);
     SIO_ASSERT(write(cfd, &corrupt_byte, 1) == 1);
     close(cfd);
 
@@ -1591,12 +1602,931 @@ static void test_persistence_checkpoint_wal(void) {
     (void)unlink(wal_path);
 }
 
+/* 17. OutputSink lifecycle, reentrant read-only queries, nested engine guard */
+static void rv_emit_two_rule(
+    const sio_snapshot_view_t *view,
+    const sio_input_t *input,
+    sio_proposal_t *prop,
+    void *user_data) {
+    (void)view;
+    (void)input;
+    (void)user_data;
+    sio_proposal_set_int(prop, "x", 1);
+    sio_proposal_emit(prop, "rv.output.one", NULL);
+    sio_proposal_emit(prop, "rv.output.two", NULL);
+}
+
+static sio_engine_t *rv_make_two_output_engine(void) {
+    sio_error_t err = {0};
+    sio_kv_map_t init;
+    sio_kv_map_init(&init);
+    SIO_ASSERT(sio_kv_map_set_int(&init, "x", 0) == SIO_OK);
+    sio_world_config_t *cfg = sio_world_config_create();
+    SIO_ASSERT(cfg != NULL);
+    const char *triggers[] = {"go"};
+    const char *writes[] = {"x"};
+    SIO_ASSERT(sio_world_config_add_input_rule(cfg, &(sio_input_rule_desc_t){
+        .id = "emit_two", .trigger_inputs = triggers, .trigger_count = 1,
+        .writes = writes, .write_count = 1, .enabled = true,
+        .evaluate = rv_emit_two_rule}, &err) == SIO_OK);
+    sio_engine_t *eng = sio_engine_create_from_state(&init, cfg, &err);
+    SIO_ASSERT(eng != NULL);
+    sio_world_config_destroy(cfg);
+    sio_kv_map_free(&init);
+    return eng;
+}
+
+typedef struct {
+    sio_engine_t *engine;
+    uint64_t sink_id;
+} rv_remove_ctx_t;
+
+static int g_rv_removed_sink_calls;
+
+static void rv_self_removing_sink(const sio_output_t *out, void *user_data) {
+    (void)out;
+    rv_remove_ctx_t *ctx = (rv_remove_ctx_t *)user_data;
+    g_rv_removed_sink_calls++;
+    SIO_ASSERT(g_rv_removed_sink_calls == 1);
+    sio_engine_remove_output_sink(ctx->engine, ctx->sink_id);
+    free(ctx);
+}
+
+static void rv_counting_sink(const sio_output_t *out, void *user_data) {
+    (void)out;
+    int *calls = (int *)user_data;
+    (*calls)++;
+}
+
+static sio_engine_t *g_rv_nested_a;
+static sio_engine_t *g_rv_nested_b;
+static sio_status_t g_rv_nested_reenter;
+
+static void rv_query_sink(const sio_output_t *out, void *user_data) {
+    (void)out;
+    bool *ok = (bool *)user_data;
+    bool good = sio_engine_input_rule_count(g_rv_nested_a) == 1 &&
+                sio_engine_dependent_rule_count(g_rv_nested_a) == 0 &&
+                sio_engine_conflict_policy(g_rv_nested_a) == SIO_CONFLICT_VALUE_MISMATCH;
+    char **ids = NULL;
+    size_t count = 99;
+    if (sio_engine_get_dependent_rule_order(g_rv_nested_a, &ids, &count) != SIO_OK ||
+        ids != NULL || count != 0) {
+        good = false;
+    }
+    sio_free_string_array(ids, count);
+    *ok = good;
+}
+
+static void rv_nested_a_sink(const sio_output_t *out, void *user_data) {
+    (void)out;
+    (void)user_data;
+    sio_input_t in;
+    SIO_ASSERT(sio_input_init(&in, "go", NULL, NULL) == SIO_OK);
+    sio_evolution_result_t res;
+    const sio_status_t st = sio_engine_evolve(g_rv_nested_b, &in, &res);
+    if (st == SIO_OK) {
+        sio_evolution_result_free(&res);
+    }
+    sio_input_free(&in);
+}
+
+static void rv_nested_b_sink(const sio_output_t *out, void *user_data) {
+    (void)out;
+    (void)user_data;
+    sio_input_t in;
+    SIO_ASSERT(sio_input_init(&in, "go", NULL, NULL) == SIO_OK);
+    sio_evolution_result_t res;
+    g_rv_nested_reenter = sio_engine_evolve(g_rv_nested_a, &in, &res);
+    sio_evolution_result_free(&res);
+    sio_input_free(&in);
+}
+
+static void test_callback_lifecycle(void) {
+    sio_input_t in;
+    SIO_ASSERT(sio_input_init(&in, "go", NULL, NULL) == SIO_OK);
+    sio_engine_t *eng = rv_make_two_output_engine();
+    rv_remove_ctx_t *ctx = (rv_remove_ctx_t *)calloc(1, sizeof(*ctx));
+    SIO_ASSERT(ctx != NULL);
+    ctx->engine = eng;
+    ctx->sink_id = sio_engine_add_output_sink(eng, rv_self_removing_sink, ctx);
+    SIO_ASSERT(ctx->sink_id != 0);
+    int regular_calls = 0;
+    SIO_ASSERT(sio_engine_add_output_sink(eng, rv_counting_sink, &regular_calls) != 0);
+    g_rv_removed_sink_calls = 0;
+    sio_evolution_result_t res;
+    SIO_ASSERT(sio_engine_evolve(eng, &in, &res) == SIO_OK);
+    SIO_ASSERT(res.committed);
+    SIO_ASSERT_EQ_INT(res.output_count, 2);
+    SIO_ASSERT_EQ_INT(g_rv_removed_sink_calls, 1);
+    SIO_ASSERT_EQ_INT(regular_calls, 2);
+    sio_evolution_result_free(&res);
+    sio_engine_destroy(eng);
+
+    /* Read-only engine queries are legal inside a sink and must not self-lock. */
+    g_rv_nested_a = rv_make_two_output_engine();
+    bool query_ok = true;
+    SIO_ASSERT(sio_engine_add_output_sink(g_rv_nested_a, rv_query_sink, &query_ok) != 0);
+    SIO_ASSERT(sio_engine_evolve(g_rv_nested_a, &in, &res) == SIO_OK);
+    SIO_ASSERT(query_ok);
+    sio_evolution_result_free(&res);
+    sio_engine_destroy(g_rv_nested_a);
+
+    /* A -> sink -> B evolve -> sink -> A evolve must fail fast, not deadlock. */
+    g_rv_nested_a = rv_make_two_output_engine();
+    g_rv_nested_b = rv_make_two_output_engine();
+    g_rv_nested_reenter = SIO_OK;
+    SIO_ASSERT(sio_engine_add_output_sink(g_rv_nested_a, rv_nested_a_sink, NULL) != 0);
+    SIO_ASSERT(sio_engine_add_output_sink(g_rv_nested_b, rv_nested_b_sink, NULL) != 0);
+    SIO_ASSERT(sio_engine_evolve(g_rv_nested_a, &in, &res) == SIO_OK);
+    SIO_ASSERT_EQ_INT(g_rv_nested_reenter, SIO_ERR_REENTRANT);
+    sio_evolution_result_free(&res);
+    sio_engine_destroy(g_rv_nested_b);
+    sio_engine_destroy(g_rv_nested_a);
+    sio_input_free(&in);
+}
+
+/* 18. Exact value/type and 64-bit version JSON round trips; strict JSON. */
+static void test_value_roundtrip_exact(void) {
+    sio_error_t err = {0};
+    sio_kv_map_t state;
+    sio_kv_map_init(&state);
+    const int64_t big_int = 9007199254740991LL;
+    SIO_ASSERT(sio_kv_map_set_int(&state, "i.max", INT64_MAX) == SIO_OK);
+    SIO_ASSERT(sio_kv_map_set_int(&state, "i.min", INT64_MIN) == SIO_OK);
+    SIO_ASSERT(sio_kv_map_set_int(&state, "i.safe_edge", big_int) == SIO_OK);
+    SIO_ASSERT(sio_kv_map_set_double(&state, "d.one", 1.0) == SIO_OK);
+    const double next = nextafter(1.0, 2.0);
+    SIO_ASSERT(sio_kv_map_set_double(&state, "d.next", next) == SIO_OK);
+    SIO_ASSERT(sio_kv_map_set_double(&state, "d.negzero", -0.0) == SIO_OK);
+    const double nan_value = NAN;
+    SIO_ASSERT(sio_kv_map_set_double(&state, "d.nan", nan_value) == SIO_OK);
+    SIO_ASSERT(sio_kv_map_set_double(&state, "d.inf", INFINITY) == SIO_OK);
+    SIO_ASSERT(sio_kv_map_set_string(&state, "s", "hello\nworld") == SIO_OK);
+    const sio_value_t null_value = sio_value_null();
+    SIO_ASSERT(sio_kv_map_set(&state, "n", &null_value) == SIO_OK);
+
+    const sio_snapshot_t *snap = NULL;
+    SIO_ASSERT(sio_snapshot_create(&state, UINT64_MAX, &snap, &err) == SIO_OK);
+    sio_kv_map_free(&state);
+    char *json = sio_snapshot_to_json_string(snap, true, &err);
+    SIO_ASSERT(json != NULL);
+    const sio_snapshot_t *restored = NULL;
+    SIO_ASSERT(sio_snapshot_from_json_string(json, &restored, &err) == SIO_OK);
+    sio_free_string(json);
+    SIO_ASSERT(sio_snapshot_equals(snap, restored));
+    SIO_ASSERT_EQ_INT(sio_snapshot_version(restored), UINT64_MAX);
+    const sio_value_t *v = sio_snapshot_find(restored, "i.safe_edge");
+    SIO_ASSERT(v && v->kind == SIO_VAL_INT && v->as.int_val == big_int);
+    v = sio_snapshot_find(restored, "d.one");
+    SIO_ASSERT(v && v->kind == SIO_VAL_DOUBLE && v->as.double_val == 1.0);
+    v = sio_snapshot_find(restored, "d.next");
+    SIO_ASSERT(v && v->kind == SIO_VAL_DOUBLE && v->as.double_val == next);
+    v = sio_snapshot_find(restored, "d.negzero");
+    SIO_ASSERT(v && v->kind == SIO_VAL_DOUBLE && signbit(v->as.double_val));
+    v = sio_snapshot_find(restored, "d.nan");
+    SIO_ASSERT(v && v->kind == SIO_VAL_DOUBLE && isnan(v->as.double_val));
+    v = sio_snapshot_find(restored, "d.inf");
+    SIO_ASSERT(v && v->kind == SIO_VAL_DOUBLE && isinf(v->as.double_val));
+    sio_snapshot_release(restored);
+    sio_snapshot_release(snap);
+
+    /* Input/output payloads and 64-bit snapshot versions use the same wire types. */
+    sio_kv_map_t payload;
+    sio_kv_map_init(&payload);
+    SIO_ASSERT(sio_kv_map_set_int(&payload, "big", INT64_MAX) == SIO_OK);
+    SIO_ASSERT(sio_kv_map_set_double(&payload, "one", 1.0) == SIO_OK);
+    sio_input_t input;
+    SIO_ASSERT(sio_input_init(&input, "evt", &payload, "unit") == SIO_OK);
+    char *in_json = sio_input_to_json_string(&input, false, &err);
+    SIO_ASSERT(in_json != NULL);
+    sio_input_t input2;
+    SIO_ASSERT(sio_input_from_json_string(in_json, &input2, &err) == SIO_OK);
+    SIO_ASSERT(sio_input_equals(&input, &input2));
+    v = sio_input_param(&input2, "one");
+    SIO_ASSERT(v && v->kind == SIO_VAL_DOUBLE);
+    sio_free_string(in_json);
+    sio_input_free(&input2);
+    sio_input_free(&input);
+
+    sio_output_t output;
+    SIO_ASSERT(sio_output_init(&output, "evt", &payload, UINT64_MAX, "rule") == SIO_OK);
+    char *out_json = sio_output_to_json_string(&output, false, &err);
+    SIO_ASSERT(out_json != NULL);
+    sio_output_t output2;
+    SIO_ASSERT(sio_output_from_json_string(out_json, &output2, &err) == SIO_OK);
+    SIO_ASSERT(sio_output_equals(&output, &output2));
+    SIO_ASSERT_EQ_INT(output2.snapshot_version, UINT64_MAX);
+    sio_free_string(out_json);
+    sio_output_free(&output2);
+    sio_output_free(&output);
+    sio_kv_map_free(&payload);
+
+    /* Legacy v1/v2 snapshots still load; malformed trailing data and embedded NUL do not. */
+    const sio_snapshot_t *legacy = NULL;
+    SIO_ASSERT(sio_snapshot_from_json_string(
+        "{\"schema\":\"sio.snapshot.v1\",\"version\":7,\"state\":{\"x\":1,\"y\":1.5}}", &legacy, &err) == SIO_OK);
+    SIO_ASSERT_EQ_INT(sio_snapshot_version(legacy), 7);
+    SIO_ASSERT(sio_snapshot_get_int(legacy, "x", -1) == 1);
+    SIO_ASSERT_EQ_INT(sio_snapshot_find(legacy, "y")->kind, SIO_VAL_DOUBLE);
+    sio_snapshot_release(legacy);
+    SIO_ASSERT(sio_snapshot_from_json_string(
+        "{\"version\":0,\"state\":{}} trailing", &legacy, &err) == SIO_ERR_JSON_PARSE);
+    SIO_ASSERT(sio_snapshot_from_json_string(
+        "{\"version\":0,\"state\":{\"a\\u0000b\":1}}", &legacy, &err) == SIO_ERR_JSON_PARSE);
+    SIO_ASSERT(sio_snapshot_from_json_string(
+        "{\"version\":0,\"state\":{\"s\":\"X\\u0000Y\"}}", &legacy, &err) == SIO_ERR_JSON_PARSE);
+    sio_input_t bad_input;
+    SIO_ASSERT(sio_input_from_json_string("{\"type\":\"x\",\"payload\":{}} trailing", &bad_input, &err) ==
+               SIO_ERR_JSON_PARSE);
+    sio_world_config_t *bad_cfg = NULL;
+    SIO_ASSERT(sio_world_config_from_json_string("{\"rules\":[]} trailing", NULL, &bad_cfg, &err) ==
+               SIO_ERR_JSON_PARSE);
+}
+
+/* 19. kv_map self-aliasing under realloc + missing shard semantics. */
+static void test_map_alias_safety(void) {
+    sio_kv_map_t map;
+    sio_kv_map_init(&map);
+    for (int i = 0; i < 8; ++i) {
+        char key[16];
+        snprintf(key, sizeof(key), "k%d", i);
+        SIO_ASSERT(sio_kv_map_set_int(&map, key, i * 10) == SIO_OK);
+    }
+    const sio_value_t *alias = sio_kv_map_find(&map, "k0");
+    SIO_ASSERT(alias != NULL);
+    SIO_ASSERT(sio_kv_map_set(&map, "new", alias) == SIO_OK);
+    const sio_value_t *copied = sio_kv_map_find(&map, "new");
+    SIO_ASSERT(copied && copied->kind == SIO_VAL_INT && copied->as.int_val == 0);
+    sio_kv_map_free(&map);
+
+    sio_kv_map_init(&map);
+    for (int i = 0; i < 8; ++i) {
+        char key[16];
+        snprintf(key, sizeof(key), "s%d", i);
+        SIO_ASSERT(sio_kv_map_set_string(&map, key, i == 0 ? "original" : "other") == SIO_OK);
+    }
+    alias = sio_kv_map_find(&map, "s0");
+    SIO_ASSERT(sio_kv_map_set(&map, "new_string", alias) == SIO_OK);
+    copied = sio_kv_map_find(&map, "new_string");
+    SIO_ASSERT(copied && strcmp(sio_value_as_string(copied, ""), "original") == 0);
+    sio_kv_map_free(&map);
+
+    const sio_snapshot_t *s0 = NULL;
+    sio_error_t err = {0};
+    SIO_ASSERT(sio_snapshot_create(NULL, 0, &s0, &err) == SIO_OK);
+    SIO_ASSERT(!sio_snapshot_shares_shard(s0, s0, "no_such_shard"));
+    SIO_ASSERT(!sio_snapshot_shares_shard(NULL, NULL, "no_such_shard"));
+    sio_snapshot_release(s0);
+
+    /* Digest order stays global strcmp order even when shard-prefix order differs. */
+    sio_kv_map_init(&map);
+    SIO_ASSERT(sio_kv_map_set_int(&map, "a-b", 1) == SIO_OK);
+    SIO_ASSERT(sio_kv_map_set_int(&map, "a.z", 1) == SIO_OK);
+    sio_snapshot_create(&map, 0, &s0, &err);
+    sio_kv_map_free(&map);
+    char digest[33];
+    sio_snapshot_state_digest(s0, digest);
+    SIO_ASSERT_STREQ(digest, "253bc36c6181a4a0ead30d5bad8fa196");
+    sio_snapshot_release(s0);
+}
+
+/* 20. A single rule's intermediate overwrite must not create a false conflict. */
+static void rv_overwrite_a(
+    const sio_snapshot_view_t *view,
+    const sio_input_t *input,
+    sio_proposal_t *prop,
+    void *user_data) {
+    (void)view;
+    (void)input;
+    (void)user_data;
+    SIO_ASSERT(sio_proposal_set_int(prop, "x", 1) == SIO_OK);
+    SIO_ASSERT(sio_proposal_set_int(prop, "x", 2) == SIO_OK);
+}
+
+static void rv_overwrite_b(
+    const sio_snapshot_view_t *view,
+    const sio_input_t *input,
+    sio_proposal_t *prop,
+    void *user_data) {
+    (void)view;
+    (void)input;
+    (void)user_data;
+    SIO_ASSERT(sio_proposal_set_int(prop, "x", 2) == SIO_OK);
+}
+
+static void test_same_rule_overwrite_conflict(void) {
+    sio_error_t err = {0};
+    sio_kv_map_t init;
+    sio_kv_map_init(&init);
+    SIO_ASSERT(sio_kv_map_set_int(&init, "x", 0) == SIO_OK);
+    sio_world_config_t *cfg = sio_world_config_create();
+    const char *triggers[] = {"go"};
+    const char *writes[] = {"x"};
+    SIO_ASSERT(sio_world_config_add_input_rule(cfg, &(sio_input_rule_desc_t){
+        .id = "overwrite_a", .trigger_inputs = triggers, .trigger_count = 1,
+        .writes = writes, .write_count = 1, .enabled = true, .evaluate = rv_overwrite_a}, &err) == SIO_OK);
+    SIO_ASSERT(sio_world_config_add_input_rule(cfg, &(sio_input_rule_desc_t){
+        .id = "overwrite_b", .trigger_inputs = triggers, .trigger_count = 1,
+        .writes = writes, .write_count = 1, .enabled = true, .evaluate = rv_overwrite_b}, &err) == SIO_OK);
+    sio_engine_t *eng = sio_engine_create_from_state(&init, cfg, &err);
+    SIO_ASSERT(eng != NULL);
+    sio_world_config_destroy(cfg);
+    sio_kv_map_free(&init);
+    sio_input_t in;
+    SIO_ASSERT(sio_input_init(&in, "go", NULL, NULL) == SIO_OK);
+    sio_evolution_result_t res;
+    SIO_ASSERT(sio_engine_evolve(eng, &in, &res) == SIO_OK);
+    SIO_ASSERT(res.committed);
+    SIO_ASSERT_EQ_INT(sio_snapshot_get_int(res.snapshot, "x", -1), 2);
+    sio_evolution_result_free(&res);
+    sio_input_free(&in);
+    sio_engine_destroy(eng);
+
+    /* Symmetric case: both rules overwrite 1 -> 2; their effective proposal matches. */
+    sio_kv_map_init(&init);
+    SIO_ASSERT(sio_kv_map_set_int(&init, "x", 0) == SIO_OK);
+    cfg = sio_world_config_create();
+    SIO_ASSERT(sio_world_config_add_input_rule(cfg, &(sio_input_rule_desc_t){
+        .id = "both_a", .trigger_inputs = triggers, .trigger_count = 1,
+        .writes = writes, .write_count = 1, .enabled = true, .evaluate = rv_overwrite_a}, &err) == SIO_OK);
+    SIO_ASSERT(sio_world_config_add_input_rule(cfg, &(sio_input_rule_desc_t){
+        .id = "both_b", .trigger_inputs = triggers, .trigger_count = 1,
+        .writes = writes, .write_count = 1, .enabled = true, .evaluate = rv_overwrite_a}, &err) == SIO_OK);
+    eng = sio_engine_create_from_state(&init, cfg, &err);
+    SIO_ASSERT(eng != NULL);
+    sio_world_config_destroy(cfg);
+    sio_kv_map_free(&init);
+    SIO_ASSERT(sio_input_init(&in, "go", NULL, NULL) == SIO_OK);
+    SIO_ASSERT(sio_engine_evolve(eng, &in, &res) == SIO_OK);
+    SIO_ASSERT(res.committed);
+    SIO_ASSERT_EQ_INT(sio_snapshot_get_int(res.snapshot, "x", -1), 2);
+    sio_evolution_result_free(&res);
+    sio_input_free(&in);
+    sio_engine_destroy(eng);
+}
+
+/* 21. WAL tail repair/resume, watermark skip, rotation, strict recovery. */
+static void rv_inc_rule(
+    const sio_snapshot_view_t *view,
+    const sio_input_t *input,
+    sio_proposal_t *prop,
+    void *user_data) {
+    (void)input;
+    (void)user_data;
+    SIO_ASSERT(sio_proposal_set_int(prop, "x", sio_view_get_int(view, "x", 0) + 1) == SIO_OK);
+}
+
+static bool rv_always_false_invariant(
+    const sio_snapshot_view_t *view,
+    char *err_buf,
+    size_t err_cap,
+    void *user_data) {
+    (void)view;
+    (void)user_data;
+    snprintf(err_buf, err_cap, "forced rejection");
+    return false;
+}
+
+static sio_world_config_t *rv_counter_config(bool add_failing_invariant) {
+    sio_error_t err = {0};
+    sio_world_config_t *cfg = sio_world_config_create();
+    SIO_ASSERT(cfg != NULL);
+    const char *triggers[] = {"inc"};
+    const char *writes[] = {"x"};
+    SIO_ASSERT(sio_world_config_add_input_rule(cfg, &(sio_input_rule_desc_t){
+        .id = "inc", .trigger_inputs = triggers, .trigger_count = 1,
+        .writes = writes, .write_count = 1, .enabled = true, .evaluate = rv_inc_rule}, &err) == SIO_OK);
+    if (add_failing_invariant) {
+        SIO_ASSERT(sio_world_config_add_invariant(cfg, &(sio_invariant_desc_t){
+            .id = "always_false", .check = rv_always_false_invariant}, &err) == SIO_OK);
+    }
+    return cfg;
+}
+
+static const sio_snapshot_t *rv_zero_x_snapshot(void) {
+    sio_error_t err = {0};
+    sio_kv_map_t init;
+    sio_kv_map_init(&init);
+    SIO_ASSERT(sio_kv_map_set_int(&init, "x", 0) == SIO_OK);
+    const sio_snapshot_t *snap = NULL;
+    SIO_ASSERT(sio_snapshot_create(&init, 0, &snap, &err) == SIO_OK);
+    sio_kv_map_free(&init);
+    return snap;
+}
+
+static void rv_append_inc(sio_wal_t *wal) {
+    sio_error_t err = {0};
+    sio_input_t in;
+    SIO_ASSERT(sio_input_init(&in, "inc", NULL, NULL) == SIO_OK);
+    SIO_ASSERT(sio_wal_append(wal, &in, &err) == SIO_OK);
+    sio_input_free(&in);
+}
+
+static void rv_evolve_and_append_inc(sio_engine_t *eng, sio_wal_t *wal) {
+    sio_error_t err = {0};
+    sio_input_t in;
+    SIO_ASSERT(sio_input_init(&in, "inc", NULL, NULL) == SIO_OK);
+    sio_evolution_result_t res;
+    SIO_ASSERT(sio_engine_evolve(eng, &in, &res) == SIO_OK);
+    SIO_ASSERT(res.committed);
+    SIO_ASSERT(sio_wal_append(wal, &in, &err) == SIO_OK);
+    sio_evolution_result_free(&res);
+    sio_input_free(&in);
+}
+
+static void test_persistence_resume_and_rotation(void) {
+    char wal_path[160], ckpt_path[160], ckpt2_path[160], bad_wal[160];
+    test_temp_path(wal_path, sizeof(wal_path), "wal_resume");
+    test_temp_path(ckpt_path, sizeof(ckpt_path), "ckpt_main");
+    test_temp_path(ckpt2_path, sizeof(ckpt2_path), "ckpt_rot");
+    test_temp_path(bad_wal, sizeof(bad_wal), "wal_reject");
+    (void)unlink(wal_path);
+    (void)unlink(ckpt_path);
+    (void)unlink(ckpt2_path);
+    (void)unlink(bad_wal);
+
+    sio_error_t err = {0};
+    const sio_snapshot_t *base = rv_zero_x_snapshot();
+    sio_world_config_t *cfg = rv_counter_config(false);
+
+    /* A torn tail is repaired by recovery; a subsequent append is then safe. */
+    sio_wal_t *wal = NULL;
+    SIO_ASSERT(sio_wal_open(wal_path, true, &wal, &err) == SIO_OK);
+    rv_append_inc(wal);
+    sio_wal_close(wal);
+    const uint8_t partial_tail[20] = {'S', 'I', 'O', 'W', 2, 0, 0, 0, 50, 0, 0, 0,
+                                      1, 0, 0, 0, 0, 0, 0, 0};
+    FILE *tail_file = fopen(wal_path, "ab");
+    SIO_ASSERT(tail_file != NULL);
+    SIO_ASSERT(fwrite(partial_tail, 1, sizeof(partial_tail), tail_file) == sizeof(partial_tail));
+    fclose(tail_file);
+
+    sio_engine_t *eng = NULL;
+    size_t replayed = 0;
+    bool tail_ignored = false;
+    SIO_ASSERT(sio_persist_recover_engine(cfg, base, NULL, wal_path, &eng, &replayed,
+                                          &tail_ignored, &err) == SIO_OK);
+    SIO_ASSERT_EQ_INT(replayed, 1);
+    SIO_ASSERT(tail_ignored);
+    const sio_snapshot_t *snap = sio_engine_snapshot(eng);
+    SIO_ASSERT_EQ_INT(sio_snapshot_get_int(snap, "x", -1), 1);
+    sio_snapshot_release(snap);
+    sio_engine_destroy(eng);
+
+    SIO_ASSERT(sio_wal_open(wal_path, true, &wal, &err) == SIO_OK);
+    rv_append_inc(wal);
+    sio_wal_close(wal);
+    eng = NULL;
+    replayed = 0;
+    tail_ignored = true;
+    err = (sio_error_t){0};
+    SIO_ASSERT(sio_persist_recover_engine(cfg, base, NULL, wal_path, &eng, &replayed,
+                                          &tail_ignored, &err) == SIO_OK);
+    SIO_ASSERT_EQ_INT(replayed, 2);
+    SIO_ASSERT(!tail_ignored);
+    snap = sio_engine_snapshot(eng);
+    SIO_ASSERT_EQ_INT(sio_snapshot_get_int(snap, "x", -1), 2);
+    SIO_ASSERT_EQ_INT(sio_snapshot_version(snap), 2);
+    sio_snapshot_release(snap);
+    sio_engine_destroy(eng);
+
+    /* Watermarked checkpoint + WAL: zero duplicate replay of non-idempotent inc. */
+    eng = sio_engine_create(base, cfg, &err);
+    SIO_ASSERT(eng != NULL);
+    /* Batch WAL fsyncs: save_checkpoint must fsync the WAL before committing
+       a watermark that claims those records are durable. */
+    SIO_ASSERT(sio_wal_open(wal_path, false, &wal, &err) == SIO_OK);
+    SIO_ASSERT_EQ_INT(sio_wal_last_seq(wal), 2);
+    SIO_ASSERT(sio_wal_truncate(wal, &err) == SIO_OK); /* isolated file for the checkpoint flow */
+    rv_evolve_and_append_inc(eng, wal); /* seq 1, x=1 */
+    rv_evolve_and_append_inc(eng, wal); /* seq 2, x=2 */
+    SIO_ASSERT_EQ_INT(sio_wal_last_seq(wal), 2);
+    snap = sio_engine_snapshot(eng);
+    SIO_ASSERT(sio_persist_save_checkpoint(ckpt_path, snap, wal, &err) == SIO_OK);
+    sio_snapshot_release(snap);
+    rv_evolve_and_append_inc(eng, wal); /* seq 3, x=3; not reflected in the checkpoint */
+    sio_wal_close(wal);
+    sio_engine_destroy(eng);
+
+    eng = NULL;
+    replayed = 0;
+    tail_ignored = true;
+    err = (sio_error_t){0};
+    SIO_ASSERT(sio_persist_recover_engine(cfg, base, ckpt_path, wal_path, &eng, &replayed,
+                                          &tail_ignored, &err) == SIO_OK);
+    SIO_ASSERT_EQ_INT(replayed, 1);
+    SIO_ASSERT(!tail_ignored);
+    snap = sio_engine_snapshot(eng);
+    SIO_ASSERT_EQ_INT(sio_snapshot_get_int(snap, "x", -1), 3);
+    SIO_ASSERT_EQ_INT(sio_snapshot_version(snap), 3);
+
+    /* Save a second checkpoint at seq 3, rotate WAL to a new generation, then append seq 1. */
+    SIO_ASSERT(sio_wal_open(wal_path, true, &wal, &err) == SIO_OK);
+    SIO_ASSERT_EQ_INT(sio_wal_last_seq(wal), 3);
+    SIO_ASSERT(sio_persist_save_checkpoint(ckpt2_path, snap, wal, &err) == SIO_OK);
+    sio_snapshot_release(snap);
+    SIO_ASSERT(sio_wal_truncate(wal, &err) == SIO_OK);
+    rv_append_inc(wal); /* fresh generation seq 1, not yet reflected in ckpt2 */
+    sio_wal_close(wal);
+    sio_engine_destroy(eng);
+
+    eng = NULL;
+    replayed = 0;
+    tail_ignored = true;
+    err = (sio_error_t){0};
+    SIO_ASSERT(sio_persist_recover_engine(cfg, base, ckpt2_path, wal_path, &eng, &replayed,
+                                          &tail_ignored, &err) == SIO_OK);
+    SIO_ASSERT_EQ_INT(replayed, 1);
+    SIO_ASSERT(!tail_ignored);
+    snap = sio_engine_snapshot(eng);
+    SIO_ASSERT_EQ_INT(sio_snapshot_get_int(snap, "x", -1), 4);
+    SIO_ASSERT_EQ_INT(sio_snapshot_version(snap), 4);
+    sio_snapshot_release(snap);
+    sio_engine_destroy(eng);
+
+    /* A WAL record that does not commit is a recovery error, not a silent skip. */
+    sio_world_config_t *bad_cfg = rv_counter_config(true);
+    SIO_ASSERT(sio_wal_open(bad_wal, true, &wal, &err) == SIO_OK);
+    rv_append_inc(wal);
+    sio_wal_close(wal);
+    eng = NULL;
+    replayed = 0;
+    tail_ignored = false;
+    err = (sio_error_t){0};
+    SIO_ASSERT_EQ_INT(sio_persist_recover_engine(bad_cfg, base, NULL, bad_wal, &eng, &replayed,
+                                                 &tail_ignored, &err),
+                      SIO_ERR_INVARIANT_FAILED);
+    SIO_ASSERT(eng == NULL);
+    SIO_ASSERT_EQ_INT(replayed, 0);
+
+    sio_world_config_destroy(bad_cfg);
+    sio_world_config_destroy(cfg);
+    sio_snapshot_release(base);
+    (void)unlink(wal_path);
+    (void)unlink(ckpt_path);
+    (void)unlink(ckpt2_path);
+    (void)unlink(bad_wal);
+}
+
+/* 22. Declarative config strict validation and checked integer increments. */
+static void rv_dummy_eval(
+    const sio_snapshot_view_t *view,
+    const sio_input_t *input,
+    sio_proposal_t *prop,
+    void *user_data) {
+    (void)view;
+    (void)input;
+    (void)prop;
+    (void)user_data;
+}
+
+static void rv_dummy_destroy(void *user_data) {
+    (void)user_data;
+}
+
+static void test_config_validation_hardening(void) {
+    sio_error_t err = {0};
+    sio_world_config_t *cfg = NULL;
+    const char *bad_configs[] = {
+        "{\"rules\":[{\"id\":\"r\",\"kind\":\"input\",\"on_input\":\"x\",\"enabled\":1,"
+        "\"actions\":[{\"op\":\"set\",\"key\":\"a\",\"value\":1}]}]}",
+        "{\"rules\":[{\"id\":\"r\",\"kind\":\"input\",\"on_input\":\"x\","
+        "\"actions\":[{\"op\":\"increment\",\"key\":\"a\",\"by\":0.5}]}]}",
+        "{\"rules\":[{\"id\":\"r\",\"kind\":\"input\",\"on_input\":\"x\","
+        "\"actions\":[{\"op\":\"increment\",\"key\":\"a\",\"by\":1e100}]}]}",
+        "{\"rules\":[{\"id\":\"r\",\"kind\":\"input\",\"on_input\":\"x\","
+        "\"actions\":[{\"op\":\"increment\",\"key\":\"a\",\"by\":9007199254740993}]}]}",
+        "{\"rules\":[{\"id\":\"r\",\"kind\":\"input\",\"on_input\":\"x\","
+        "\"actions\":[{\"op\":\"increment\",\"key\":\"a\",\"by\":9007199254740992}]}]}",
+        "{\"rules\":[{\"id\":\"r\",\"kind\":\"input\",\"on_input\":\"x\","
+        "\"when\":[{\"key\":\"a\",\"op\":\"gt\",\"value\":\"10\"}],"
+        "\"actions\":[{\"op\":\"set\",\"key\":\"b\",\"value\":1}]}]}",
+        "{\"rules\":[{\"id\":\"r\",\"kind\":\"input\",\"on_input\":\"x\","
+        "\"emit\":[{\"type\":\"evt\",\"payload_from_key\":{\"out\":123}}]}]}",
+        "{\"rules\":[{\"id\":\"r\",\"kind\":\"input\",\"on_input\":\"x\","
+        "\"actions\":[{\"op\":\"set\",\"key\":\"a\",\"value\":1}]}],"
+        "\"invariants\":[{\"id\":\"i\",\"key\":\"\",\"op\":\"exists\"}]}",
+    };
+    for (size_t i = 0; i < sizeof(bad_configs) / sizeof(bad_configs[0]); ++i) {
+        err = (sio_error_t){0};
+        cfg = NULL;
+        SIO_ASSERT_EQ_INT(sio_world_config_from_json_string(bad_configs[i], NULL, &cfg, &err),
+                          SIO_ERR_JSON_PARSE);
+        SIO_ASSERT(cfg == NULL);
+    }
+
+    /* A typed scalar is accepted in declarative JSON and preserves the full int64 value. */
+    err = (sio_error_t){0};
+    SIO_ASSERT(sio_world_config_from_json_string(
+        "{\"rules\":[{\"id\":\"setbig\",\"kind\":\"input\",\"on_input\":\"set\",\"writes\":[\"a\"],"
+        "\"actions\":[{\"op\":\"set\",\"key\":\"a\",\"value\":{\"$type\":\"i64\","
+        "\"$value\":\"9223372036854775807\"}}]}]}",
+        NULL, &cfg, &err) == SIO_OK);
+    sio_kv_map_t init;
+    sio_kv_map_init(&init);
+    SIO_ASSERT(sio_kv_map_set_int(&init, "a", 0) == SIO_OK);
+    sio_engine_t *eng = sio_engine_create_from_state(&init, cfg, &err);
+    SIO_ASSERT(eng != NULL);
+    sio_kv_map_free(&init);
+    sio_world_config_destroy(cfg);
+    sio_input_t in;
+    SIO_ASSERT(sio_input_init(&in, "set", NULL, NULL) == SIO_OK);
+    sio_evolution_result_t res;
+    SIO_ASSERT(sio_engine_evolve(eng, &in, &res) == SIO_OK);
+    SIO_ASSERT(res.committed);
+    SIO_ASSERT_EQ_INT(sio_snapshot_get_int(res.snapshot, "a", 0), INT64_MAX);
+    sio_evolution_result_free(&res);
+    sio_engine_destroy(eng);
+
+    /* Runtime increment overflow becomes a rule failure, not signed-overflow UB. */
+    err = (sio_error_t){0};
+    cfg = NULL;
+    SIO_ASSERT(sio_world_config_from_json_string(
+        "{\"rules\":[{\"id\":\"inc\",\"kind\":\"input\",\"on_input\":\"inc\",\"writes\":[\"a\"],"
+        "\"actions\":[{\"op\":\"increment\",\"key\":\"a\",\"by\":1}]}]}",
+        NULL, &cfg, &err) == SIO_OK);
+    sio_kv_map_init(&init);
+    SIO_ASSERT(sio_kv_map_set_int(&init, "a", INT64_MAX) == SIO_OK);
+    eng = sio_engine_create_from_state(&init, cfg, &err);
+    SIO_ASSERT(eng != NULL);
+    sio_kv_map_free(&init);
+    sio_world_config_destroy(cfg);
+    sio_input_free(&in);
+    SIO_ASSERT(sio_input_init(&in, "inc", NULL, NULL) == SIO_OK);
+    SIO_ASSERT_EQ_INT(sio_engine_evolve(eng, &in, &res), SIO_ERR_RULE_FAILED);
+    SIO_ASSERT(!res.committed);
+    const sio_snapshot_t *snap = sio_engine_snapshot(eng);
+    SIO_ASSERT_EQ_INT(sio_snapshot_get_int(snap, "a", -1), INT64_MAX);
+    sio_snapshot_release(snap);
+    sio_evolution_result_free(&res);
+    sio_input_free(&in);
+    sio_engine_destroy(eng);
+
+    /* Typed i64 'by' is the lossless opt-in for increments beyond 2^53. */
+    err = (sio_error_t){0};
+    cfg = NULL;
+    SIO_ASSERT(sio_world_config_from_json_string(
+        "{\"rules\":[{\"id\":\"incbig\",\"kind\":\"input\",\"on_input\":\"inc\",\"writes\":[\"a\"],"
+        "\"actions\":[{\"op\":\"increment\",\"key\":\"a\",\"by\":{\"$type\":\"i64\","
+        "\"$value\":\"9007199254740993\"}}]}]}",
+        NULL, &cfg, &err) == SIO_OK);
+    sio_kv_map_init(&init);
+    SIO_ASSERT(sio_kv_map_set_int(&init, "a", 0) == SIO_OK);
+    eng = sio_engine_create_from_state(&init, cfg, &err);
+    SIO_ASSERT(eng != NULL);
+    sio_kv_map_free(&init);
+    sio_world_config_destroy(cfg);
+    SIO_ASSERT(sio_input_init(&in, "inc", NULL, NULL) == SIO_OK);
+    SIO_ASSERT(sio_engine_evolve(eng, &in, &res) == SIO_OK);
+    SIO_ASSERT(res.committed);
+    SIO_ASSERT_EQ_INT(sio_snapshot_get_int(res.snapshot, "a", 0), 9007199254740993LL);
+    sio_evolution_result_free(&res);
+    sio_input_free(&in);
+    sio_engine_destroy(eng);
+
+    /* A destroy hook without a clone hook cannot make user_data owned. */
+    sio_world_config_t *hook_cfg = sio_world_config_create();
+    const char *triggers[] = {"go"};
+    int borrowed = 7;
+    err = (sio_error_t){0};
+    SIO_ASSERT_EQ_INT(sio_world_config_add_input_rule(hook_cfg, &(sio_input_rule_desc_t){
+        .id = "bad_hooks", .trigger_inputs = triggers, .trigger_count = 1,
+        .enabled = true, .evaluate = rv_dummy_eval, .user_data = &borrowed,
+        .clone_user_data = NULL, .destroy_user_data = rv_dummy_destroy}, &err),
+        SIO_ERR_INVALID_ARG);
+    sio_world_config_destroy(hook_cfg);
+}
+
+/* 23. Static world schema/buffer validation, full-step reentrancy guard, sink clear. */
+typedef struct {
+    uint64_t version;
+    int32_t a;
+    int32_t b;
+} rv_static_state_t;
+
+enum { RV_SF_A = 0, RV_SF_B = 1 };
+
+static void rv_static_set_a(
+    const sio_static_view_t *view,
+    const sio_static_input_t *input,
+    sio_static_proposal_t *prop,
+    void *user_data) {
+    (void)view;
+    (void)user_data;
+    int32_t value = 0;
+    memcpy(&value, input->payload, sizeof(value));
+    SIO_ASSERT(sio_static_set_i32(prop, RV_SF_A, value) == SIO_OK);
+}
+
+static void rv_static_emit_two(
+    const sio_static_view_t *view,
+    const sio_static_input_t *input,
+    sio_static_proposal_t *prop,
+    void *user_data) {
+    (void)view;
+    (void)input;
+    (void)user_data;
+    SIO_ASSERT(sio_static_emit(prop, 1U, NULL, 0) == SIO_OK);
+    SIO_ASSERT(sio_static_emit(prop, 2U, NULL, 0) == SIO_OK);
+}
+
+static void rv_static_dep_dummy(
+    const sio_static_view_t *view,
+    sio_static_proposal_t *prop,
+    void *user_data) {
+    (void)view;
+    (void)prop;
+    (void)user_data;
+}
+
+static bool rv_static_inv_ok(
+    const sio_static_view_t *view,
+    char *err_buf,
+    size_t err_cap,
+    void *user_data) {
+    (void)view;
+    (void)err_buf;
+    (void)err_cap;
+    (void)user_data;
+    return true;
+}
+
+typedef struct {
+    sio_static_world_t *world;
+    sio_status_t nested_status;
+    bool nested_committed;
+} rv_static_reenter_ctx_t;
+
+static void rv_static_reenter_rule(
+    const sio_static_view_t *view,
+    const sio_static_input_t *input,
+    sio_static_proposal_t *prop,
+    void *user_data) {
+    (void)view;
+    rv_static_reenter_ctx_t *ctx = (rv_static_reenter_ctx_t *)user_data;
+    int32_t value = 0;
+    memcpy(&value, input->payload, sizeof(value));
+    SIO_ASSERT(sio_static_set_i32(prop, RV_SF_A, value) == SIO_OK);
+    sio_static_input_t nested = {.type = 99U};
+    sio_static_result_t nested_result;
+    ctx->nested_status = sio_static_world_evolve(ctx->world, &nested, &nested_result);
+    ctx->nested_committed = nested_result.committed;
+}
+
+static sio_static_world_t *g_rv_static_sink_world;
+static int g_rv_static_sink_calls;
+
+static void rv_static_self_clear_sink(const sio_static_output_t *out, void *user_data) {
+    (void)out;
+    g_rv_static_sink_calls++;
+    sio_static_world_set_sink(g_rv_static_sink_world, NULL, NULL);
+    free(user_data);
+}
+
+static void test_static_world_hardening(void) {
+    sio_error_t err = {0};
+    const sio_static_field_desc_t fields[] = {
+        {RV_SF_A, "a", offsetof(rv_static_state_t, a), sizeof(int32_t), SIO_STATIC_FLD_I32},
+        {RV_SF_B, "b", offsetof(rv_static_state_t, b), sizeof(int32_t), SIO_STATIC_FLD_I32},
+    };
+    const sio_static_schema_t schema = {
+        .state_size = sizeof(rv_static_state_t),
+        .fields = fields,
+        .field_count = 2,
+        .has_version_field = true,
+        .version_field_offset = offsetof(rv_static_state_t, version),
+        .conflict_policy = SIO_CONFLICT_VALUE_MISMATCH,
+    };
+    const rv_static_state_t init = {.version = 0, .a = 0, .b = 0};
+    union {
+        uint64_t align;
+        unsigned char bytes[128];
+    } storage;
+    rv_static_state_t *ba = (rv_static_state_t *)storage.bytes;
+    rv_static_state_t *bb = (rv_static_state_t *)(storage.bytes + 32);
+    rv_static_state_t *bw = (rv_static_state_t *)(storage.bytes + 64);
+    sio_static_world_t world;
+
+    /* Overflowed offset can no longer wrap past state_size. */
+    const sio_static_field_desc_t overflow_fields[] = {
+        {0, "bad", (size_t)-4, 8, SIO_STATIC_FLD_U64},
+    };
+    sio_static_schema_t bad_schema = schema;
+    bad_schema.fields = overflow_fields;
+    bad_schema.field_count = 1;
+    bad_schema.has_version_field = false;
+    SIO_ASSERT_EQ_INT(sio_static_world_init(&world, &bad_schema, &init, ba, bb, bw, NULL, 0, NULL, 0, NULL, 0, &err),
+                      SIO_ERR_INVALID_ARG);
+    SIO_ASSERT_EQ_INT(sio_static_world_init(&world, &schema, &init, ba, ba, bw, NULL, 0, NULL, 0, NULL, 0, &err),
+                      SIO_ERR_INVALID_ARG);
+    SIO_ASSERT_EQ_INT(sio_static_world_init(&world, &schema, &init, storage.bytes, storage.bytes + 8,
+                                           storage.bytes + 64, NULL, 0, NULL, 0, NULL, 0, &err),
+                      SIO_ERR_INVALID_ARG);
+
+    /* Overlapping fields and version field overlap are rejected. */
+    const sio_static_field_desc_t overlap_fields[] = {
+        {0, "x", offsetof(rv_static_state_t, a), 4, SIO_STATIC_FLD_I32},
+        {1, "y", offsetof(rv_static_state_t, a), 4, SIO_STATIC_FLD_I32},
+    };
+    sio_static_schema_t overlap_schema = schema;
+    overlap_schema.fields = overlap_fields;
+    overlap_schema.field_count = 2;
+    SIO_ASSERT_EQ_INT(sio_static_world_init(&world, &overlap_schema, &init, ba, bb, bw, NULL, 0, NULL, 0, NULL, 0, &err),
+                      SIO_ERR_INVALID_ARG);
+    sio_static_schema_t version_overlap = schema;
+    version_overlap.version_field_offset = offsetof(rv_static_state_t, a);
+    SIO_ASSERT_EQ_INT(sio_static_world_init(&world, &version_overlap, &init, ba, bb, bw, NULL, 0, NULL, 0, NULL, 0, &err),
+                      SIO_ERR_INVALID_ARG);
+
+    /* NULL arrays with non-zero counts, unknown policy and stale masks fail cleanly. */
+    SIO_ASSERT_EQ_INT(sio_static_world_init(&world, &schema, &init, ba, bb, bw, NULL, 0, NULL, 1, NULL, 0, &err),
+                      SIO_ERR_INVALID_ARG);
+    sio_static_schema_t bad_policy = schema;
+    bad_policy.conflict_policy = (sio_conflict_policy_t)99;
+    SIO_ASSERT_EQ_INT(sio_static_world_init(&world, &bad_policy, &init, ba, bb, bw, NULL, 0, NULL, 0, NULL, 0, &err),
+                      SIO_ERR_INVALID_ARG);
+    const sio_static_dep_rule_t bad_mask_rules[] = {
+        {.id = "badmask", .depends_mask = (1ULL << 60), .writes_mask = 1ULL, .enabled = true,
+         .evaluate = rv_static_dep_dummy},
+    };
+    SIO_ASSERT_EQ_INT(sio_static_world_init(&world, &schema, &init, ba, bb, bw, NULL, 0,
+                                           bad_mask_rules, 1, NULL, 0, &err),
+                      SIO_ERR_INVALID_ARG);
+    const sio_static_input_rule_t valid_input_rules[] = {
+        {.id = "valid_set", .trigger_inputs = {1U}, .trigger_count = 1,
+         .writes_mask = (1ULL << RV_SF_A), .enabled = true, .evaluate = rv_static_set_a},
+    };
+    SIO_ASSERT(sio_static_world_init(&world, &schema, &init, ba, bb, bw,
+                                     valid_input_rules, 1, NULL, 0, NULL, 0, &err) == SIO_OK);
+    const sio_static_invariant_t colliding_invariants[] = {
+        {.id = "valid_set", .check = rv_static_inv_ok},
+    };
+    SIO_ASSERT_EQ_INT(sio_static_world_init(&world, &schema, &init, ba, bb, bw,
+                                           valid_input_rules, 1, NULL, 0,
+                                           colliding_invariants, 1, &err),
+                      SIO_ERR_DUPLICATE_ID);
+
+    /* Reentry from a rule callback is rejected without changing the outer commit. */
+    rv_static_reenter_ctx_t rctx = {.world = &world, .nested_status = SIO_OK, .nested_committed = true};
+    const sio_static_input_rule_t reenter_rules[] = {
+        {.id = "set_a", .trigger_inputs = {1U}, .trigger_count = 1,
+         .writes_mask = (1ULL << RV_SF_A), .enabled = true,
+         .evaluate = rv_static_reenter_rule, .user_data = &rctx},
+    };
+    SIO_ASSERT(sio_static_world_init(&world, &schema, &init, ba, bb, bw,
+                                     reenter_rules, 1, NULL, 0, NULL, 0, &err) == SIO_OK);
+    sio_static_input_t in = {.type = 1U, .payload_size = sizeof(int32_t)};
+    const int32_t seven = 7;
+    memcpy(in.payload, &seven, sizeof(seven));
+    sio_static_result_t res;
+    SIO_ASSERT(sio_static_world_evolve(&world, &in, &res) == SIO_OK);
+    SIO_ASSERT(res.committed);
+    SIO_ASSERT_EQ_INT(rctx.nested_status, SIO_ERR_REENTRANT);
+    SIO_ASSERT(!rctx.nested_committed);
+    const rv_static_state_t *snap = (const rv_static_state_t *)sio_static_world_snapshot(&world, NULL);
+    SIO_ASSERT(snap && snap->version == 1 && snap->a == 7);
+
+    /* Clearing a sink from its own callback stops delivery of the second output. */
+    const sio_static_input_rule_t emit_rules[] = {
+        {.id = "emit", .trigger_inputs = {2U}, .trigger_count = 1, .enabled = true,
+         .evaluate = rv_static_emit_two},
+    };
+    SIO_ASSERT(sio_static_world_init(&world, &schema, &init, ba, bb, bw,
+                                     emit_rules, 1, NULL, 0, NULL, 0, &err) == SIO_OK);
+    g_rv_static_sink_world = &world;
+    g_rv_static_sink_calls = 0;
+    void *sink_ctx = malloc(8);
+    SIO_ASSERT(sink_ctx != NULL);
+    sio_static_world_set_sink(&world, rv_static_self_clear_sink, sink_ctx);
+    sio_static_input_t out_in = {.type = 2U};
+    SIO_ASSERT(sio_static_world_evolve(&world, &out_in, &res) == SIO_OK);
+    SIO_ASSERT(res.committed);
+    SIO_ASSERT_EQ_INT(res.output_count, 2);
+    SIO_ASSERT_EQ_INT(g_rv_static_sink_calls, 1);
+
+    /* A maxed-out version field cannot wrap to zero on a static evolve. */
+    const rv_static_state_t max_init = {.version = UINT64_MAX, .a = 0, .b = 0};
+    SIO_ASSERT(sio_static_world_init(&world, &schema, &max_init, ba, bb, bw,
+                                     NULL, 0, NULL, 0, NULL, 0, &err) == SIO_OK);
+    sio_static_input_t exhausted_in = {.type = 7U};
+    SIO_ASSERT_EQ_INT(sio_static_world_evolve(&world, &exhausted_in, &res),
+                      SIO_ERR_VERSION_EXHAUSTED);
+    SIO_ASSERT(!res.committed);
+    uint64_t still_max = 0;
+    const rv_static_state_t *held = (const rv_static_state_t *)sio_static_world_snapshot(&world, &still_max);
+    SIO_ASSERT(held && held->version == UINT64_MAX && still_max == UINT64_MAX);
+}
+
 typedef struct {
     const char *name;
     void (*fn)(void);
 } test_case_entry_t;
 
 int main(int argc, char **argv) {
+#ifdef _WIN32
+    _fmode = _O_BINARY;
+#endif
     const test_case_entry_t cases[] = {
         {"snapshot_immutability", test_snapshot_immutability},
         {"state_evolution", test_state_evolution},
@@ -1614,6 +2544,13 @@ int main(int argc, char **argv) {
         {"concurrent_evolution", test_concurrent_evolution},
         {"static_world_zero_malloc", test_static_world_zero_malloc},
         {"persistence_checkpoint_wal", test_persistence_checkpoint_wal},
+        {"callback_lifecycle", test_callback_lifecycle},
+        {"value_roundtrip_exact", test_value_roundtrip_exact},
+        {"map_alias_safety", test_map_alias_safety},
+        {"same_rule_overwrite_conflict", test_same_rule_overwrite_conflict},
+        {"persistence_resume_and_rotation", test_persistence_resume_and_rotation},
+        {"config_validation_hardening", test_config_validation_hardening},
+        {"static_world_hardening", test_static_world_hardening},
     };
     const size_t case_count = sizeof(cases) / sizeof(cases[0]);
 

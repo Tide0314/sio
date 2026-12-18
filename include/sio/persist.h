@@ -26,6 +26,21 @@ sio_status_t sio_persist_save_snapshot(
     const sio_snapshot_t *snap,
     sio_error_t *err);
 
+/*
+ * Saves a checkpoint that records `snap` together with the current WAL
+ * watermark (wal_id + last appended sequence). The caller guarantees that
+ * the snapshot already reflects every record appended to `wal` so far.
+ * On recovery, records with the same wal_id and seq <= watermark are skipped.
+ * Use this instead of sio_persist_save_snapshot in a checkpoint+WAL workflow.
+ * The WAL is fsync'd before the checkpoint is committed; failure poisons the
+ * WAL handle and returns SIO_ERR_IO.
+ */
+sio_status_t sio_persist_save_checkpoint(
+    const char *checkpoint_path,
+    const sio_snapshot_t *snap,
+    sio_wal_t *wal,
+    sio_error_t *err);
+
 sio_status_t sio_persist_load_snapshot(
     const char *checkpoint_path,
     const sio_snapshot_t **out_snap,
@@ -43,15 +58,23 @@ sio_status_t sio_wal_append(
     sio_error_t *err);
 
 sio_status_t sio_wal_truncate(sio_wal_t *wal, sio_error_t *err);
+uint64_t sio_wal_last_seq(const sio_wal_t *wal);
 void sio_wal_close(sio_wal_t *wal);
 
 /*
  * Recovers a world engine from an optional checkpoint file and optional WAL file:
  * - If checkpoint_path exists, restores its snapshot as base; otherwise uses default_initial_or_null.
- * - Replays all intact CRC32-verified WAL inputs in order.
- * - If the final WAL record was partially written (e.g., mid-write power loss), ignores that incomplete
- *   tail, sets *out_truncated_tail_ignored = true, and returns SIO_OK at the last consistent snapshot.
- * - Mid-file corruption returns SIO_ERR_JSON_PARSE.
+ * - If the checkpoint was written by sio_persist_save_checkpoint, records whose
+ *   wal_id matches the checkpoint watermark and seq <= watermark are skipped.
+ *   A WAL with a different wal_id is treated as a new generation and replayed
+ *   from the start (e.g. after a checkpoint + wal_truncate rotation).
+ * - All other intact CRC32-verified WAL inputs are replayed in order. Each one
+ *   must commit; a rejected/failed evolution aborts recovery with that status.
+ * - If the final WAL record was torn or failed its CRC at EOF, recovery truncates
+ *   the WAL back to the last complete record (fsync'd), sets
+ *   *out_truncated_tail_ignored = true, and returns SIO_OK at the last
+ *   consistent snapshot. Mid-file corruption returns SIO_ERR_JSON_PARSE.
+ *   *out_replayed_count counts records actually applied in this recovery.
  */
 sio_status_t sio_persist_recover_engine(
     const sio_world_config_t *config,

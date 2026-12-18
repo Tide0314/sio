@@ -1,6 +1,7 @@
 #include "internal.h"
 
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -79,12 +80,27 @@ cJSON *sio_output_to_cjson(const sio_output_t *output) {
         cJSON_Delete(root);
         return NULL;
     }
-    cJSON_AddStringToObject(root, "schema", "sio.output.v1");
-    cJSON_AddStringToObject(root, "type", output->type);
-    cJSON_AddItemToObject(root, "payload", payload);
-    cJSON_AddNumberToObject(root, "snapshot_version", (double)output->snapshot_version);
+    char version_buf[32];
+    snprintf(version_buf, sizeof(version_buf), "%llu",
+             (unsigned long long)output->snapshot_version);
+    const bool header_ok =
+        cJSON_AddStringToObject(root, "schema", "sio.output.v2") != NULL &&
+        cJSON_AddStringToObject(root, "type", output->type) != NULL &&
+        cJSON_AddStringToObject(root, "snapshot_version", version_buf) != NULL;
+    if (!header_ok) {
+        cJSON_Delete(payload);
+        cJSON_Delete(root);
+        return NULL;
+    }
+    if (!sio_cjson_add_take(root, "payload", payload)) {
+        cJSON_Delete(root);
+        return NULL;
+    }
     if (output->produced_by && output->produced_by[0] != '\0') {
-        cJSON_AddStringToObject(root, "produced_by", output->produced_by);
+        if (cJSON_AddStringToObject(root, "produced_by", output->produced_by) == NULL) {
+            cJSON_Delete(root);
+            return NULL;
+        }
     }
     return root;
 }
@@ -96,7 +112,9 @@ sio_status_t sio_output_from_cjson(const cJSON *j, sio_output_t *out_output, sio
     }
     const cJSON *schema = cJSON_GetObjectItemCaseSensitive(j, "schema");
     if (schema) {
-        if (!cJSON_IsString(schema) || strcmp(schema->valuestring, "sio.output.v1") != 0) {
+        if (!cJSON_IsString(schema) ||
+            (strcmp(schema->valuestring, "sio.output.v1") != 0 &&
+             strcmp(schema->valuestring, "sio.output.v2") != 0)) {
             sio_error_set(err, SIO_ERR_JSON_PARSE, "Unsupported WorldOutput schema");
             return SIO_ERR_JSON_PARSE;
         }
@@ -120,13 +138,11 @@ sio_status_t sio_output_from_cjson(const cJSON *j, sio_output_t *out_output, sio
     uint64_t ver = 0;
     const cJSON *vj = cJSON_GetObjectItemCaseSensitive(j, "snapshot_version");
     if (vj && !cJSON_IsNull(vj)) {
-        if (!cJSON_IsNumber(vj) || !isfinite(vj->valuedouble) || vj->valuedouble < 0.0 ||
-            floor(vj->valuedouble) != vj->valuedouble || vj->valuedouble > 9007199254740991.0) {
+        if (!sio_u64_from_cjson(vj, &ver)) {
             sio_kv_map_free(&payload);
             sio_error_set(err, SIO_ERR_JSON_PARSE, "WorldOutput 'snapshot_version' must be a non-negative integer");
             return SIO_ERR_JSON_PARSE;
         }
-        ver = (uint64_t)vj->valuedouble;
     }
 
     const char *by = NULL;
@@ -159,6 +175,9 @@ char *sio_output_to_json_string(const sio_output_t *output, bool pretty, sio_err
     }
     char *copy = sio_strdup(raw);
     cJSON_free(raw);
+    if (!copy) {
+        sio_error_set(err, SIO_ERR_OOM, "Out of memory duplicating WorldOutput JSON string");
+    }
     return copy;
 }
 
@@ -171,7 +190,7 @@ sio_status_t sio_output_from_json_string(const char *json_text, sio_output_t *ou
         sio_error_set(err, SIO_ERR_JSON_PARSE, "WorldOutput JSON exceeds 4 MiB limit");
         return SIO_ERR_JSON_PARSE;
     }
-    cJSON *root = cJSON_Parse(json_text);
+    cJSON *root = cJSON_ParseWithOpts(json_text, NULL, true);
     if (!root) {
         sio_error_set(err, SIO_ERR_JSON_PARSE, "Invalid WorldOutput JSON");
         return SIO_ERR_JSON_PARSE;

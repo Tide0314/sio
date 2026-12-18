@@ -98,11 +98,23 @@ cJSON *sio_input_to_cjson(const sio_input_t *input) {
         cJSON_Delete(root);
         return NULL;
     }
-    cJSON_AddStringToObject(root, "schema", "sio.input.v1");
-    cJSON_AddStringToObject(root, "type", input->type);
-    cJSON_AddItemToObject(root, "payload", payload);
+    const bool header_ok =
+        cJSON_AddStringToObject(root, "schema", "sio.input.v2") != NULL &&
+        cJSON_AddStringToObject(root, "type", input->type) != NULL;
+    if (!header_ok) {
+        cJSON_Delete(payload);
+        cJSON_Delete(root);
+        return NULL;
+    }
+    if (!sio_cjson_add_take(root, "payload", payload)) {
+        cJSON_Delete(root);
+        return NULL;
+    }
     if (input->source && input->source[0] != '\0') {
-        cJSON_AddStringToObject(root, "source", input->source);
+        if (cJSON_AddStringToObject(root, "source", input->source) == NULL) {
+            cJSON_Delete(root);
+            return NULL;
+        }
     }
     return root;
 }
@@ -114,7 +126,9 @@ sio_status_t sio_input_from_cjson(const cJSON *j, sio_input_t *out_input, sio_er
     }
     const cJSON *schema = cJSON_GetObjectItemCaseSensitive(j, "schema");
     if (schema) {
-        if (!cJSON_IsString(schema) || strcmp(schema->valuestring, "sio.input.v1") != 0) {
+        if (!cJSON_IsString(schema) ||
+            (strcmp(schema->valuestring, "sio.input.v1") != 0 &&
+             strcmp(schema->valuestring, "sio.input.v2") != 0)) {
             sio_error_set(err, SIO_ERR_JSON_PARSE, "Unsupported WorldInput schema");
             return SIO_ERR_JSON_PARSE;
         }
@@ -168,6 +182,9 @@ char *sio_input_to_json_string(const sio_input_t *input, bool pretty, sio_error_
     }
     char *copy = sio_strdup(raw);
     cJSON_free(raw);
+    if (!copy) {
+        sio_error_set(err, SIO_ERR_OOM, "Out of memory duplicating WorldInput JSON string");
+    }
     return copy;
 }
 
@@ -180,7 +197,7 @@ sio_status_t sio_input_from_json_string(const char *json_text, sio_input_t *out_
         sio_error_set(err, SIO_ERR_JSON_PARSE, "WorldInput JSON exceeds 4 MiB limit");
         return SIO_ERR_JSON_PARSE;
     }
-    cJSON *root = cJSON_Parse(json_text);
+    cJSON *root = cJSON_ParseWithOpts(json_text, NULL, true);
     if (!root) {
         sio_error_set(err, SIO_ERR_JSON_PARSE, "Invalid WorldInput JSON");
         return SIO_ERR_JSON_PARSE;
@@ -239,13 +256,31 @@ char *sio_replay_tape_to_json_string(const sio_replay_tape_t *tape, bool pretty,
         return NULL;
     }
     cJSON *root = cJSON_CreateObject();
-    cJSON *snap_json = sio_snapshot_to_cjson(tape->initial_snapshot);
     cJSON *arr = cJSON_CreateArray();
-    if (!root || !snap_json || !arr) {
+    cJSON *snap_json = sio_snapshot_to_cjson(tape->initial_snapshot);
+    if (!root || !arr || !snap_json) {
         cJSON_Delete(root);
-        cJSON_Delete(snap_json);
         cJSON_Delete(arr);
+        cJSON_Delete(snap_json);
         sio_error_set(err, SIO_ERR_OOM, "Out of memory serializing ReplayTape");
+        return NULL;
+    }
+    if (cJSON_AddStringToObject(root, "schema", "sio.replay.v2") == NULL) {
+        cJSON_Delete(root);
+        cJSON_Delete(arr);
+        cJSON_Delete(snap_json);
+        sio_error_set(err, SIO_ERR_OOM, "Failed serializing ReplayTape header");
+        return NULL;
+    }
+    if (!sio_cjson_add_take(root, "initial_snapshot", snap_json)) {
+        cJSON_Delete(root);
+        cJSON_Delete(arr);
+        sio_error_set(err, SIO_ERR_OOM, "Failed serializing ReplayTape initial snapshot");
+        return NULL;
+    }
+    if (!sio_cjson_add_take(root, "inputs", arr)) {
+        cJSON_Delete(root);
+        sio_error_set(err, SIO_ERR_OOM, "Failed serializing ReplayTape inputs");
         return NULL;
     }
     for (size_t i = 0; i < tape->input_count; ++i) {
@@ -253,15 +288,10 @@ char *sio_replay_tape_to_json_string(const sio_replay_tape_t *tape, bool pretty,
         if (!item || !cJSON_AddItemToArray(arr, item)) {
             cJSON_Delete(item);
             cJSON_Delete(root);
-            cJSON_Delete(snap_json);
-            cJSON_Delete(arr);
             sio_error_set(err, SIO_ERR_OOM, "Failed serializing ReplayTape input");
             return NULL;
         }
     }
-    cJSON_AddStringToObject(root, "schema", "sio.replay.v1");
-    cJSON_AddItemToObject(root, "initial_snapshot", snap_json);
-    cJSON_AddItemToObject(root, "inputs", arr);
 
     char *raw = pretty ? cJSON_Print(root) : cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
@@ -271,6 +301,9 @@ char *sio_replay_tape_to_json_string(const sio_replay_tape_t *tape, bool pretty,
     }
     char *copy = sio_strdup(raw);
     cJSON_free(raw);
+    if (!copy) {
+        sio_error_set(err, SIO_ERR_OOM, "Out of memory duplicating ReplayTape JSON string");
+    }
     return copy;
 }
 
@@ -288,7 +321,7 @@ sio_status_t sio_replay_tape_from_json_string(
     }
     memset(out_tape, 0, sizeof(*out_tape));
 
-    cJSON *root = cJSON_Parse(json_text);
+    cJSON *root = cJSON_ParseWithOpts(json_text, NULL, true);
     if (!root || !cJSON_IsObject(root)) {
         cJSON_Delete(root);
         sio_error_set(err, SIO_ERR_JSON_PARSE, "Invalid ReplayTape JSON");
@@ -296,7 +329,9 @@ sio_status_t sio_replay_tape_from_json_string(
     }
     const cJSON *schema = cJSON_GetObjectItemCaseSensitive(root, "schema");
     if (schema) {
-        if (!cJSON_IsString(schema) || strcmp(schema->valuestring, "sio.replay.v1") != 0) {
+        if (!cJSON_IsString(schema) ||
+            (strcmp(schema->valuestring, "sio.replay.v1") != 0 &&
+             strcmp(schema->valuestring, "sio.replay.v2") != 0)) {
             cJSON_Delete(root);
             sio_error_set(err, SIO_ERR_JSON_PARSE, "Unsupported ReplayTape schema");
             return SIO_ERR_JSON_PARSE;

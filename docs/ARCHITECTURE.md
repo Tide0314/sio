@@ -1,4 +1,4 @@
-# SIO Architecture Documentation (Pure C11 v0.1)
+# SIO Architecture Documentation (Pure C11 v0.2)
 
 ## 1. Fundamental Model
 
@@ -58,7 +58,7 @@ For each `sio_engine_evolve(engine, input, &result)`:
    - Registered `sio_invariant_check_fn` predicates validate the candidate `S_next` view.
 6. **Produce consistent `S_next`**: Build minimal `sio_snapshot_delta_t` and derive `S_next` (`version + 1`).
 7. **Atomically publish `S_next`**: Swap `published_snapshot` under `snapshot_mutex` and release the superseded reference.
-8. **Publish `sio_output_t`s**: Pre-copied sinks are invoked under a `_Thread_local` re-entrancy guard strictly **after** Step 7 so sinks calling `sio_engine_snapshot()` observe `S_next` safely while synchronous `sio_engine_evolve()` / `reconfigure()` re-entry fails fast with `SIO_ERR_REENTRANT` rather than deadlocking.
+8. **Publish `sio_output_t`s**: Retained sink subscriptions are invoked under a `_Thread_local` activity-stack guard strictly **after** Step 7, so sinks calling `sio_engine_snapshot()` observe `S_next` safely. Read-only queries and `replay()` use a separate short-lived config lock and remain callable from callbacks. Synchronous `sio_engine_evolve()` / config mutation / `reconfigure()` re-entry — including nested A→sink→B→sink→A — fails fast with `SIO_ERR_REENTRANT` rather than deadlocking. Removing a sink is synchronous with respect to an in-flight callback on another thread; a sink may remove itself from its own callback, after which no later output in that dispatch reaches it.
 
 If any step in 2–6 fails (including allocation failure inside `sio_proposal_*`), `published_snapshot` stays unchanged and zero outputs are published.
 
@@ -69,7 +69,7 @@ If any step in 2–6 fails (including allocation failure inside `sio_proposal_*`
 
 ### 2.4 Dynamic Configuration & Deterministic Replay
 
-- **JSON Dynamic Configuration (`src/config.c`)**: Parsed via `cJSON` (`sio_world_config_from_json_string`), supporting declarative rules (`on_input`, `depends_on`, `writes`, `when`, `actions`, `emit`), JSON invariants, and custom C rule factories registered in `sio_rule_registry_t` with `clone_user_data` / `destroy_user_data` hooks.
+- **JSON Dynamic Configuration (`src/config.c`)**: Parsed strictly via `cJSON` (`sio_world_config_from_json_string`), supporting declarative rules (`on_input`, `depends_on`, `writes`, `when`, `actions`, `emit`), JSON invariants, and custom C rule factories registered in `sio_rule_registry_t` with `clone_user_data` / `destroy_user_data` hooks. For non-NULL `user_data`, both hooks must be supplied together (owned) or both omitted (borrowed); a lone destroy hook is rejected and cloning never inherits a destroy hook without its clone hook. Integer `increment` validates finite exact int64 `by` at load and checks overflow during evaluation; non-boolean `enabled`, non-numeric order comparisons and malformed `payload_from_key` are rejected at load.
 - **Deterministic Replay (`sio_engine_replay`, `sio_engine_replay_tape`)**: Retains `compiled_world` and executes an isolated simulation over `sio_replay_tape_t` without modifying live state or firing physical `sio_output_sink_fn` callbacks.
 
 ### 2.5 Zero-Malloc Static Struct Mode (`include/sio/static_world.h`, `src/static_world.c`)
@@ -77,22 +77,25 @@ If any step in 2–6 fails (including allocation failure inside `sio_proposal_*`
 - Complements the dynamic key-value engine for hard-real-time / embedded targets (`64MB` MCUs / 7×24 gateway daemons).
 - Operates directly on caller-provided native C `struct` buffers (two alternating snapshot buffers + one scratch staging buffer) with **zero dynamic memory allocation** in `init`, `evolve`, or `replay`.
 - Replaces string-key sets with `uint64_t` bitmasks (`1ULL << field_id` across up to 64 fields), preserving Kahn DAG cycle rejection, conflict detection, invariant checks, atomic double-buffer publish, and re-entrancy guards.
+- Init validates full-range buffer/field/version ranges without offset overflow, rejects overlapping fields/version or partially overlapping buffers, rejects rule masks that reference missing fields, and rejects NULL rule arrays with non-zero counts. The entire `evolve()` call — not only sink dispatch — is covered by the re-entrancy guard, and sink delivery stops immediately if a callback clears or replaces its sink/user_data.
+- **Snapshot lifetime**: only two committed generations are retained. A borrowed snapshot pointer from generation N remains valid through generation N+1 and is overwritten by generation N+2; callers who need to keep it longer must copy it. This is the explicit zero-malloc trade-off in [include/sio/static_world.h](../include/sio/static_world.h).
 
 ### 2.6 Crash-Safe Checkpoint & WAL Recovery (`include/sio/persist.h`, `src/persist.c`)
 
-- **Atomic Snapshot Checkpoints**: Writes CRC32-framed `SIOC` records to `<path>.tmp`, `fsync()`s the file, atomically `rename()`s onto `<path>`, and `fsync()`s the parent directory.
-- **Input WAL**: Appends CRC32-framed `SIOW` input records with optional `fsync()`. During `sio_persist_recover_engine()`, an incomplete trailing record caused by mid-write power loss is safely ignored while mid-file corruption is rejected explicitly.
+- **Atomic Snapshot Checkpoints**: Writes CRC32-framed `SIOC` records to a unique `mkstemp` temp file, `fsync()`s the file, atomically `rename()`s onto `<path>`, and propagates `fsync()` failures of the parent directory. `sio_persist_save_checkpoint(path, snap, wal)` additionally stores the WAL generation id and last reflected sequence (the watermark).
+- **Input WAL (`SIOW` v2)**: Frames carry a 32-byte header with generation id, monotonic sequence, length and CRC32. Writes are staged as one buffer and a failed write/fsync poisons the handle and attempts rollback. During recovery or `sio_wal_open()`, a torn/corrupt trailing record is truncated back to the last complete frame and fsync'd, mid-file corruption is rejected, and recovery skips records at or below a matching checkpoint watermark. If the WAL belongs to a different generation (after `sio_wal_truncate()` following a durable checkpoint), it is replayed from sequence 1. Every non-skipped WAL input must commit during recovery; otherwise recovery fails with the engine's status instead of silently leaving the engine behind.
+- **Typed JSON v2**: snapshot/input/output/replay JSON encodes numeric values as `{"$type":"i64"|"f64","$value":"..."}` (decimal string for int64, 16 hex digits of IEEE-754 bits for double) and versions as decimal strings. This preserves kinds and bit patterns exactly. v1 snapshot/input/output/replay documents remain readable for migration; v0.1 WAL frames are not accepted. Config JSON still uses plain JSON numbers for authoring and accepts typed envelopes for exact values.
 
 ---
 
-## 3. Important Assumptions and Trade-offs (C11 v0.1)
+## 3. Important Assumptions and Trade-offs (C11 v0.2)
 
-| Topic | Decision in C11 v0.1 | Trade-off / Rationale |
+| Topic | Decision in C11 v0.2 | Trade-off / Rationale |
 |---|---|---|
 | Dynamic vs static schema | String-keyed sharded maps + `cJSON` | Maximizes v0.1 flexibility (dynamic config, arbitrary replay tapes); for hard real-time embedded targets (e.g., 1ms MCU/V4 loops), keys can be replaced by compile-time enum IDs + double-buffered flat `struct` snapshots with zero `malloc`. |
-| Number precision in JSON | `cJSON` stores JSON numbers as IEEE-754 `double` | Integers within `±2^53` round-trip bit-exactly as `SIO_VAL_INT`; 64-bit integers beyond `2^53` should be encoded as strings if exact JSON round-trip is needed. |
+| Number precision in JSON | v2 persisted scalars use typed i64/f64 envelopes | Exact int64, double bits, ±0 and NaN payloads round-trip; plain JSON numbers remain convenient for config authoring. cJSON's number printer is only used for config/interchange, never for persisted SIO values. |
 | Concurrency primitives | `pthread_mutex_t` (`Threads::Threads`), C11 `<stdatomic.h>` & `_Thread_local` | Portable on Linux with full ThreadSanitizer happens-before instrumentation. |
-| Memory ownership | Explicit `*_free` / `*_destroy` / `sio_snapshot_release` | Verified leak-free across all 11 test suites with AddressSanitizer + LeakSanitizer + UndefinedBehaviorSanitizer. |
+| Memory ownership | Explicit `*_free` / `*_destroy` / `sio_snapshot_release`; owned `user_data` requires clone+destroy pair | 23 test suites, including targeted lifecycle and callback tests, run in CI under AddressSanitizer + LeakSanitizer + UndefinedBehaviorSanitizer and ThreadSanitizer. Hooks that are not paired are rejected; borrowed pointers are never destroyed by SIO. |
 | Conflict & cycle policy | Fail-fast atomic abort + static cycle rejection | Preserves pure determinism; temporal feedback loops cross physical time via subsequent `sio_input_t` stimuli. |
 
 ---

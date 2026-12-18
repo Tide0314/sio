@@ -54,6 +54,14 @@ typedef bool (*sio_invariant_check_fn)(
 typedef void *(*sio_user_data_clone_fn)(void *user_data);
 typedef void (*sio_user_data_destroy_fn)(void *user_data);
 
+/*
+ * user_data ownership for all rule/invariant descriptors:
+ * - If user_data is NULL, the hooks are ignored.
+ * - If user_data is non-NULL, provide BOTH clone_user_data and
+ *   destroy_user_data (owned: every config/engine clone gets its own copy), or
+ *   NEITHER (borrowed: the pointer must outlive every config/engine that uses
+ *   it and is never destroyed by SIO). Providing only one hook is rejected.
+ */
 typedef struct {
     const char *id;
     const char *const *trigger_inputs;
