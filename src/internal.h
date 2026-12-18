@@ -52,6 +52,9 @@ cJSON *sio_value_to_cjson(const sio_value_t *v);
 sio_status_t sio_value_from_cjson(const cJSON *j, sio_value_t *out, sio_error_t *err);
 cJSON *sio_kv_map_to_cjson(const sio_kv_map_t *map);
 sio_status_t sio_kv_map_from_cjson(const cJSON *j, sio_kv_map_t *out, sio_error_t *err);
+bool sio_cjson_add_take(cJSON *object, const char *key, cJSON *item);
+bool sio_u64_from_decimal(const char *s, uint64_t *out);
+bool sio_u64_from_cjson(const cJSON *j, uint64_t *out);
 
 cJSON *sio_snapshot_to_cjson(const sio_snapshot_t *snap);
 sio_status_t sio_snapshot_from_cjson(const cJSON *j, const sio_snapshot_t **out_snap, sio_error_t *err);

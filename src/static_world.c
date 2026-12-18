@@ -3,6 +3,26 @@
 #include <stdio.h>
 #include <string.h>
 
+/* True when the whole [a, a+size) and [b, b+size) address ranges intersect. Uses
+ * subtraction instead of pointer addition so the comparison cannot overflow. */
+static bool static_ranges_overlap(const void *a, const void *b, size_t size) {
+    const uintptr_t ap = (uintptr_t)a;
+    const uintptr_t bp = (uintptr_t)b;
+    if (ap <= bp) {
+        return size > (size_t)(bp - ap);
+    }
+    return size > (size_t)(ap - bp);
+}
+
+/* True when [a_off, a_off+a_size) and [b_off, b_off+b_size) intersect. Safe without
+ * assuming that either offset + size fits in size_t. */
+static bool static_offsets_overlap(size_t a_off, size_t a_size, size_t b_off, size_t b_size) {
+    if (b_off >= a_off) {
+        return (b_off - a_off) < a_size;
+    }
+    return (a_off - b_off) < b_size;
+}
+
 typedef struct {
     uint8_t field_id;
     uint8_t data[SIO_STATIC_MAX_PAYLOAD_BYTES];
@@ -73,10 +93,19 @@ static bool field_bytes_equal(
             return va == vb;
         }
         case SIO_STATIC_FLD_F64: {
-            double va = 0.0, vb = 0.0;
-            memcpy(&va, a_bytes, sizeof(va));
-            memcpy(&vb, b_bytes, sizeof(vb));
-            return va == vb;
+            /* Compare normalized bit patterns (the same contract as sio_value_equals and
+             * the snapshot digest): +0.0 == -0.0, identical NaN bit patterns compare equal,
+             * and NaNs with different payloads compare unequal. */
+            uint64_t ba = 0, bb = 0;
+            memcpy(&ba, a_bytes, sizeof(ba));
+            memcpy(&bb, b_bytes, sizeof(bb));
+            if ((ba & 0x7fffffffffffffffULL) == 0ULL) {
+                ba = 0ULL;
+            }
+            if ((bb & 0x7fffffffffffffffULL) == 0ULL) {
+                bb = 0ULL;
+            }
+            return ba == bb;
         }
         case SIO_STATIC_FLD_BYTES:
             return memcmp(a_bytes, b_bytes, f->size) == 0;
@@ -148,12 +177,30 @@ sio_status_t sio_static_world_init(
         schema->field_count > SIO_STATIC_MAX_FIELDS ||
         input_rule_count > SIO_STATIC_MAX_INPUT_RULES ||
         dep_rule_count > SIO_STATIC_MAX_DEP_RULES ||
-        invariant_count > SIO_STATIC_MAX_INVARIANTS) {
+        invariant_count > SIO_STATIC_MAX_INVARIANTS ||
+        (input_rule_count > 0 && !input_rules) ||
+        (dep_rule_count > 0 && !dep_rules) ||
+        (invariant_count > 0 && !invariants)) {
         sio_error_set(err, SIO_ERR_INVALID_ARG, "Invalid arguments or limits in sio_static_world_init");
         return SIO_ERR_INVALID_ARG;
     }
-    if (buf_a == buf_b || buf_a == scratch_work || buf_b == scratch_work) {
-        sio_error_set(err, SIO_ERR_INVALID_ARG, "Static world buffers must be distinct");
+    if (schema->conflict_policy != SIO_CONFLICT_VALUE_MISMATCH &&
+        schema->conflict_policy != SIO_CONFLICT_SINGLE_WRITER) {
+        sio_error_set(err, SIO_ERR_INVALID_ARG, "Unknown conflict_policy in sio_static_world_init");
+        return SIO_ERR_INVALID_ARG;
+    }
+    if (static_ranges_overlap(buf_a, buf_b, schema->state_size) ||
+        static_ranges_overlap(buf_a, scratch_work, schema->state_size) ||
+        static_ranges_overlap(buf_b, scratch_work, schema->state_size)) {
+        sio_error_set(err, SIO_ERR_INVALID_ARG, "Static world buffer ranges must not overlap");
+        return SIO_ERR_INVALID_ARG;
+    }
+    /* An exact self-copy from a buffer start is allowed; any partial overlap is not. */
+    if (initial_state != buf_a && initial_state != buf_b && initial_state != scratch_work &&
+        (static_ranges_overlap(initial_state, buf_a, schema->state_size) ||
+         static_ranges_overlap(initial_state, buf_b, schema->state_size) ||
+         static_ranges_overlap(initial_state, scratch_work, schema->state_size))) {
+        sio_error_set(err, SIO_ERR_INVALID_ARG, "initial_state partially overlaps a static world buffer");
         return SIO_ERR_INVALID_ARG;
     }
 
@@ -161,29 +208,58 @@ sio_status_t sio_static_world_init(
     world->schema = *schema;
     world->schema.fields = world->fields;
 
+    uint64_t declared_fields_mask = 0ULL;
     for (size_t i = 0; i < schema->field_count; ++i) {
         const sio_static_field_desc_t *f = &schema->fields[i];
         if (f->id >= SIO_STATIC_MAX_FIELDS || !f->name || f->name[0] == '\0' ||
             world->field_present[f->id] || f->size == 0 || f->size > SIO_STATIC_MAX_PAYLOAD_BYTES ||
-            f->offset + f->size > schema->state_size ||
+            f->offset > schema->state_size || f->size > schema->state_size - f->offset ||
             f->size != expected_kind_size(f->kind, f->size)) {
             sio_error_set(err, SIO_ERR_INVALID_ARG, "Invalid field descriptor at index %zu", i);
             return SIO_ERR_INVALID_ARG;
         }
+        for (size_t j = 0; j < i; ++j) {
+            const sio_static_field_desc_t *g = &schema->fields[j];
+            if (static_offsets_overlap(f->offset, f->size, g->offset, g->size)) {
+                sio_error_set(err, SIO_ERR_INVALID_ARG, "Overlapping field descriptor at index %zu", i);
+                return SIO_ERR_INVALID_ARG;
+            }
+        }
         world->fields[f->id] = *f;
         world->field_present[f->id] = true;
+        declared_fields_mask |= (1ULL << f->id);
     }
 
-    if (schema->has_version_field && schema->version_field_offset + sizeof(uint64_t) > schema->state_size) {
-        sio_error_set(err, SIO_ERR_INVALID_ARG, "version_field_offset out of bounds");
-        return SIO_ERR_INVALID_ARG;
+    if (schema->has_version_field) {
+        if (schema->version_field_offset > schema->state_size ||
+            sizeof(uint64_t) > schema->state_size - schema->version_field_offset) {
+            sio_error_set(err, SIO_ERR_INVALID_ARG, "version_field_offset out of bounds");
+            return SIO_ERR_INVALID_ARG;
+        }
+        for (size_t i = 0; i < schema->field_count; ++i) {
+            const sio_static_field_desc_t *f = &schema->fields[i];
+            if (static_offsets_overlap(
+                    schema->version_field_offset,
+                    sizeof(uint64_t),
+                    f->offset,
+                    f->size)) {
+                sio_error_set(
+                    err,
+                    SIO_ERR_INVALID_ARG,
+                    "version field overlaps field descriptor '%s'",
+                    f->name);
+                return SIO_ERR_INVALID_ARG;
+            }
+        }
     }
 
     /* Validate unique IDs across all rules */
     for (size_t i = 0; i < input_rule_count; ++i) {
         const sio_static_input_rule_t *r = &input_rules[i];
         if (!r->id || r->id[0] == '\0' || !r->evaluate ||
-            (!r->match_any_input && (r->trigger_count == 0 || r->trigger_count > SIO_STATIC_MAX_TRIGGERS))) {
+            r->trigger_count > SIO_STATIC_MAX_TRIGGERS ||
+            (!r->match_any_input && r->trigger_count == 0) ||
+            (r->writes_mask != 0ULL && (r->writes_mask & ~declared_fields_mask) != 0ULL)) {
             sio_error_set(err, SIO_ERR_INVALID_ARG, "Invalid static input rule at index %zu", i);
             return SIO_ERR_INVALID_ARG;
         }
@@ -198,7 +274,9 @@ sio_status_t sio_static_world_init(
 
     for (size_t i = 0; i < dep_rule_count; ++i) {
         const sio_static_dep_rule_t *d = &dep_rules[i];
-        if (!d->id || d->id[0] == '\0' || !d->evaluate || d->depends_mask == 0ULL) {
+        if (!d->id || d->id[0] == '\0' || !d->evaluate || d->depends_mask == 0ULL ||
+            (d->depends_mask & ~declared_fields_mask) != 0ULL ||
+            (d->writes_mask & ~declared_fields_mask) != 0ULL) {
             sio_error_set(err, SIO_ERR_INVALID_ARG, "Invalid static dependent rule at index %zu", i);
             return SIO_ERR_INVALID_ARG;
         }
@@ -225,6 +303,18 @@ sio_status_t sio_static_world_init(
         if (!inv->id || inv->id[0] == '\0' || !inv->check) {
             sio_error_set(err, SIO_ERR_INVALID_ARG, "Invalid static invariant at index %zu", i);
             return SIO_ERR_INVALID_ARG;
+        }
+        for (size_t j = 0; j < input_rule_count; ++j) {
+            if (strcmp(input_rules[j].id, inv->id) == 0) {
+                sio_error_set(err, SIO_ERR_DUPLICATE_ID, "Duplicate rule/invariant id: %s", inv->id);
+                return SIO_ERR_DUPLICATE_ID;
+            }
+        }
+        for (size_t j = 0; j < dep_rule_count; ++j) {
+            if (strcmp(dep_rules[j].id, inv->id) == 0) {
+                sio_error_set(err, SIO_ERR_DUPLICATE_ID, "Duplicate rule/invariant id: %s", inv->id);
+                return SIO_ERR_DUPLICATE_ID;
+            }
         }
         for (size_t j = 0; j < i; ++j) {
             if (strcmp(invariants[j].id, inv->id) == 0) {
@@ -300,7 +390,8 @@ sio_status_t sio_static_world_init(
     world->active_idx = 0;
     world->version = 0;
 
-    memcpy(world->buffers[0], initial_state, schema->state_size);
+    /* memmove (not memcpy) so an allowed exact self-copy from a buffer start is well-defined. */
+    memmove(world->buffers[0], initial_state, schema->state_size);
     if (schema->has_version_field) {
         memcpy(&world->version, world->buffers[0] + schema->version_field_offset, sizeof(uint64_t));
     }
@@ -349,6 +440,10 @@ static sio_status_t run_static_step(
         return SIO_ERR_INVALID_ARG;
     }
 
+    if (current_version == UINT64_MAX) {
+        sio_error_set(&res->error, SIO_ERR_VERSION_EXHAUSTED, "Snapshot version space exhausted");
+        return SIO_ERR_VERSION_EXHAUSTED;
+    }
     const uint64_t candidate_version = current_version + 1ULL;
     memcpy(work_buf, current_buf, world->schema.state_size);
 
@@ -428,6 +523,7 @@ static sio_status_t run_static_step(
                     STATIC_ABORT(SIO_ERR_OOM, "Exceeded static output capacity");                        \
                 }                                                                                        \
                 sio_static_output_t *dst = &staged_outputs[staged_output_count++];                       \
+                memset(dst, 0, sizeof(*dst));                                                            \
                 dst->type = (prop_var).outputs[oi].type;                                                 \
                 dst->payload_size = (prop_var).outputs[oi].payload_size;                                 \
                 if (dst->payload_size > 0) {                                                             \
@@ -514,20 +610,31 @@ sio_status_t sio_static_world_evolve(
     if (!world || !world->initialized || !out_result) {
         return SIO_ERR_INVALID_ARG;
     }
-    if (world->in_sink_dispatch) {
+    if (world->evolving || world->in_sink_dispatch) {
+        /* Re-entrant calls from rules, dependent rules, invariants or sinks must not touch
+         * the in-flight evolution. Report the current committed generation without
+         * modifying the world (the outer evolve still owns the evolving flag). */
         memset(out_result, 0, sizeof(*out_result));
         out_result->version = world->version;
         out_result->snapshot = world->buffers[world->active_idx];
-        sio_error_set(&out_result->error, SIO_ERR_REENTRANT, "Re-entrant sio_static_world_evolve() inside sink");
+        sio_error_set(
+            &out_result->error,
+            SIO_ERR_REENTRANT,
+            "Re-entrant sio_static_world_evolve() during active evolution");
         return SIO_ERR_REENTRANT;
     }
 
     const uint8_t cur_idx = world->active_idx;
     const uint8_t next_idx = (uint8_t)(cur_idx ^ 1U);
 
+    /* Guard every callback (input rules, dependent rules, invariants and sink) for the
+     * entire evolve. Every exit path below clears this flag. */
+    world->evolving = true;
+
     const sio_status_t st =
         run_static_step(world, world->buffers[cur_idx], world->version, world->scratch_work, input, out_result);
-    if (!out_result->committed) {
+    if (st != SIO_OK || !out_result->committed) {
+        world->evolving = false;
         return st;
     }
 
@@ -537,15 +644,27 @@ sio_status_t sio_static_world_evolve(
     world->version = out_result->version;
     out_result->snapshot = world->buffers[next_idx];
 
-    /* Step 8: Publish outputs strictly after commit */
-    if (world->sink && out_result->output_count > 0) {
+    /* Step 8: Publish outputs strictly after commit.
+     *
+     * Capture the callback and its user_data at dispatch start. Before every invocation
+     * re-check that the world still holds that exact pair: a callback may clear or replace
+     * the sink (and possibly free/replace its user_data) from inside the callback. In that
+     * case the remaining outputs are dropped, the old callback is never invoked again and
+     * the old user_data is never touched again. */
+    sio_static_output_sink_fn dispatch_sink = world->sink;
+    void *dispatch_user_data = world->sink_user_data;
+    if (dispatch_sink != NULL && out_result->output_count > 0) {
         world->in_sink_dispatch = true;
         for (size_t i = 0; i < out_result->output_count; ++i) {
-            world->sink(&out_result->outputs[i], world->sink_user_data);
+            if (world->sink != dispatch_sink || world->sink_user_data != dispatch_user_data) {
+                break;
+            }
+            dispatch_sink(&out_result->outputs[i], dispatch_user_data);
         }
-        world->in_sink_dispatch = false;
     }
 
+    world->in_sink_dispatch = false;
+    world->evolving = false;
     return SIO_OK;
 }
 
@@ -570,15 +689,25 @@ sio_status_t sio_static_world_replay(
         sio_error_set(err, SIO_ERR_INVALID_ARG, "Invalid arguments in sio_static_world_replay");
         return SIO_ERR_INVALID_ARG;
     }
-    if (replay_buf_a == replay_buf_b || replay_buf_a == replay_work || replay_buf_b == replay_work) {
-        sio_error_set(err, SIO_ERR_INVALID_ARG, "Replay buffers must be distinct");
+    const size_t replay_state_size = world->schema.state_size;
+    if (static_ranges_overlap(replay_buf_a, replay_buf_b, replay_state_size) ||
+        static_ranges_overlap(replay_buf_a, replay_work, replay_state_size) ||
+        static_ranges_overlap(replay_buf_b, replay_work, replay_state_size)) {
+        sio_error_set(err, SIO_ERR_INVALID_ARG, "Replay buffer ranges must not overlap");
+        return SIO_ERR_INVALID_ARG;
+    }
+    if (initial_state != replay_buf_a && initial_state != replay_buf_b && initial_state != replay_work &&
+        (static_ranges_overlap(initial_state, replay_buf_a, replay_state_size) ||
+         static_ranges_overlap(initial_state, replay_buf_b, replay_state_size) ||
+         static_ranges_overlap(initial_state, replay_work, replay_state_size))) {
+        sio_error_set(err, SIO_ERR_INVALID_ARG, "Replay initial_state partially overlaps a replay buffer");
         return SIO_ERR_INVALID_ARG;
     }
 
     uint8_t *bufs[2] = {(uint8_t *)replay_buf_a, (uint8_t *)replay_buf_b};
     uint8_t active = 0;
     uint64_t ver = initial_version;
-    memcpy(bufs[0], initial_state, world->schema.state_size);
+    memmove(bufs[0], initial_state, world->schema.state_size);
 
     size_t out_total = 0;
     bool all_ok = true;
@@ -672,6 +801,7 @@ sio_status_t sio_static_emit(
         return SIO_ERR_OOM;
     }
     static_output_item_t *out = &prop->outputs[prop->output_count++];
+    memset(out, 0, sizeof(*out));
     out->type = output_type;
     out->payload_size = payload_size;
     if (payload_size > 0) {

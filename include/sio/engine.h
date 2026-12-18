@@ -116,7 +116,17 @@ sio_status_t sio_engine_reconfigure_from_json_string(
     const sio_rule_registry_t *registry_or_null,
     sio_error_t *err);
 
+/* Returns 0 on OOM/invalid args. Sinks run after the snapshot is committed. */
 uint64_t sio_engine_add_output_sink(sio_engine_t *engine, sio_output_sink_fn sink, void *user_data);
+/*
+ * Removing a sink prevents all further callbacks, including later outputs in
+ * the current dispatch. The call that detaches the subscription waits for an
+ * in-flight callback on it to finish before returning; a sink removing itself
+ * from its own callback may release user_data immediately after this call
+ * returns. Concurrent duplicate removal of the same sink id is not a second
+ * wait barrier: serialize removal (or use one owner for the id's lifetime)
+ * when multiple threads may remove the same subscription.
+ */
 void sio_engine_remove_output_sink(sio_engine_t *engine, uint64_t sink_id);
 
 sio_status_t sio_engine_evolve(

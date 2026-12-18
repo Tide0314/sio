@@ -70,13 +70,31 @@ static const sio_shard_t *find_shard_for_key(const sio_snapshot_t *snap, const c
     if (!snap || !key) {
         return NULL;
     }
-    char *prefix = shard_prefix_of(key);
-    if (!prefix) {
-        return NULL;
+    /* Allocation-free lookup: compare the key's prefix with each shard's
+       stored prefix using an explicit length. Read-only lookups must not fail
+       (or become "missing") merely because malloc failed. */
+    const char *dot = strchr(key, '.');
+    const size_t prefix_len = dot ? (size_t)(dot - key) : strlen(key);
+    size_t lo = 0;
+    size_t hi = snap->shard_count;
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2;
+        const char *stored = snap->shards[mid]->prefix;
+        const size_t stored_len = strlen(stored);
+        const size_t common = stored_len < prefix_len ? stored_len : prefix_len;
+        int cmp = memcmp(stored, key, common);
+        if (cmp == 0) {
+            cmp = (stored_len < prefix_len) ? -1 : (stored_len > prefix_len ? 1 : 0);
+        }
+        if (cmp < 0) {
+            lo = mid + 1;
+        } else if (cmp > 0) {
+            hi = mid;
+        } else {
+            return snap->shards[mid];
+        }
     }
-    const sio_shard_t *sh = find_shard(snap, prefix);
-    free(prefix);
-    return sh;
+    return NULL;
 }
 
 void sio_snapshot_delta_init(sio_snapshot_delta_t *delta) {
@@ -426,28 +444,34 @@ sio_status_t sio_snapshot_entries(const sio_snapshot_t *snap, sio_kv_map_t *out_
 bool sio_snapshot_shares_shard(const sio_snapshot_t *a, const sio_snapshot_t *b, const char *shard_prefix) {
     const sio_shard_t *sa = find_shard(a, shard_prefix);
     const sio_shard_t *sb = find_shard(b, shard_prefix);
-    return sa == sb;
+    return sa != NULL && sa == sb;
 }
 
 bool sio_snapshot_equals(const sio_snapshot_t *a, const sio_snapshot_t *b) {
     if (a == b) {
         return true;
     }
-    if (!a || !b || a->version != b->version || a->total_keys != b->total_keys) {
+    if (!a || !b || a->version != b->version || a->total_keys != b->total_keys ||
+        a->shard_count != b->shard_count) {
         return false;
     }
-    sio_kv_map_t ma, mb;
-    if (sio_snapshot_entries(a, &ma) != SIO_OK) {
-        return false;
+    /* Both snapshots keep shards ordered by prefix and entries keyed in
+       lexicographic order. Comparing them directly is allocation-free and
+       cannot turn OOM into a false inequality. */
+    for (size_t i = 0; i < a->shard_count; ++i) {
+        const sio_shard_t *sa = a->shards[i];
+        const sio_shard_t *sb = b->shards[i];
+        if (strcmp(sa->prefix, sb->prefix) != 0 || sa->entries.count != sb->entries.count) {
+            return false;
+        }
+        for (size_t j = 0; j < sa->entries.count; ++j) {
+            if (strcmp(sa->entries.items[j].key, sb->entries.items[j].key) != 0 ||
+                !sio_value_equals(&sa->entries.items[j].value, &sb->entries.items[j].value)) {
+                return false;
+            }
+        }
     }
-    if (sio_snapshot_entries(b, &mb) != SIO_OK) {
-        sio_kv_map_free(&ma);
-        return false;
-    }
-    const bool eq = sio_kv_map_equals(&ma, &mb);
-    sio_kv_map_free(&ma);
-    sio_kv_map_free(&mb);
-    return eq;
+    return true;
 }
 
 /* 128-bit FNV-1a deterministic digest */
@@ -500,21 +524,74 @@ static void fnv_feed_value(uint64_t *h1, uint64_t *h2, const sio_value_t *v) {
     }
 }
 
+static void hash_entries_global_order(const sio_snapshot_t *snap, uint64_t *h1, uint64_t *h2) {
+    if (!snap || snap->total_keys == 0) {
+        return;
+    }
+    /* K-way merge of the sorted shard maps preserves the original digest
+       contract (keys hashed in global strcmp order, independent of which shard
+       owns a key). Small snapshots use stack cursors and allocate nothing. */
+    size_t stack_cursors[64];
+    size_t *cursors = stack_cursors;
+    bool heap_cursors = false;
+    if (snap->shard_count > (sizeof(stack_cursors) / sizeof(stack_cursors[0]))) {
+        cursors = (size_t *)calloc(snap->shard_count, sizeof(size_t));
+        if (!cursors) {
+            /* A digest has no error channel. Under OOM at least hash every
+               entry in a deterministic content-dependent order rather than
+               emitting a fixed empty-state fingerprint. */
+            for (size_t i = 0; i < snap->shard_count; ++i) {
+                const sio_shard_t *sh = snap->shards[i];
+                for (size_t j = 0; j < sh->entries.count; ++j) {
+                    fnv_feed_str(h1, h2, sh->entries.items[j].key);
+                    fnv_feed_value(h1, h2, &sh->entries.items[j].value);
+                }
+            }
+            return;
+        }
+        heap_cursors = true;
+    } else {
+        memset(cursors, 0, snap->shard_count * sizeof(size_t));
+    }
+
+    size_t remaining = snap->total_keys;
+    while (remaining > 0) {
+        size_t best_shard = snap->shard_count;
+        const char *best_key = NULL;
+        for (size_t i = 0; i < snap->shard_count; ++i) {
+            const sio_shard_t *sh = snap->shards[i];
+            if (cursors[i] >= sh->entries.count) {
+                continue;
+            }
+            const char *key = sh->entries.items[cursors[i]].key;
+            if (best_shard == snap->shard_count || strcmp(key, best_key) < 0) {
+                best_shard = i;
+                best_key = key;
+            }
+        }
+        if (best_shard == snap->shard_count) {
+            break;
+        }
+        const sio_shard_t *sh = snap->shards[best_shard];
+        const sio_kv_entry_t *entry = &sh->entries.items[cursors[best_shard]];
+        fnv_feed_str(h1, h2, entry->key);
+        fnv_feed_value(h1, h2, &entry->value);
+        cursors[best_shard]++;
+        remaining--;
+    }
+    if (heap_cursors) {
+        free(cursors);
+    }
+}
+
 static void compute_digest(const sio_snapshot_t *snap, bool include_version, char out_hex[33]) {
     uint64_t h1 = 14695981039346656037ULL;
     uint64_t h2 = 0x9E3779B97F4A7C15ULL;
     if (include_version) {
         fnv_feed_u64(&h1, &h2, snap ? snap->version : 0);
     }
-    sio_kv_map_t sorted;
-    if (sio_snapshot_entries(snap, &sorted) == SIO_OK) {
-        fnv_feed_u64(&h1, &h2, (uint64_t)sorted.count);
-        for (size_t i = 0; i < sorted.count; ++i) {
-            fnv_feed_str(&h1, &h2, sorted.items[i].key);
-            fnv_feed_value(&h1, &h2, &sorted.items[i].value);
-        }
-        sio_kv_map_free(&sorted);
-    }
+    fnv_feed_u64(&h1, &h2, (uint64_t)(snap ? snap->total_keys : 0));
+    hash_entries_global_order(snap, &h1, &h2);
     snprintf(out_hex, 33, "%016llx%016llx", (unsigned long long)h1, (unsigned long long)h2);
 }
 
@@ -543,9 +620,21 @@ cJSON *sio_snapshot_to_cjson(const sio_snapshot_t *snap) {
         return NULL;
     }
 
-    cJSON_AddStringToObject(root, "schema", "sio.snapshot.v1");
-    cJSON_AddNumberToObject(root, "version", (double)(snap ? snap->version : 0));
-    cJSON_AddItemToObject(root, "state", state_obj);
+    char version_buf[32];
+    snprintf(version_buf, sizeof(version_buf), "%llu",
+             (unsigned long long)(snap ? snap->version : 0));
+    const bool header_ok =
+        cJSON_AddStringToObject(root, "schema", "sio.snapshot.v2") != NULL &&
+        cJSON_AddStringToObject(root, "version", version_buf) != NULL;
+    if (!header_ok) {
+        cJSON_Delete(state_obj);
+        cJSON_Delete(root);
+        return NULL;
+    }
+    if (!sio_cjson_add_take(root, "state", state_obj)) {
+        cJSON_Delete(root);
+        return NULL;
+    }
     return root;
 }
 
@@ -556,14 +645,16 @@ sio_status_t sio_snapshot_from_cjson(const cJSON *j, const sio_snapshot_t **out_
     }
     const cJSON *schema = cJSON_GetObjectItemCaseSensitive(j, "schema");
     if (schema) {
-        if (!cJSON_IsString(schema) || strcmp(schema->valuestring, "sio.snapshot.v1") != 0) {
+        if (!cJSON_IsString(schema) ||
+            (strcmp(schema->valuestring, "sio.snapshot.v1") != 0 &&
+             strcmp(schema->valuestring, "sio.snapshot.v2") != 0)) {
             sio_error_set(err, SIO_ERR_JSON_PARSE, "Unsupported snapshot schema");
             return SIO_ERR_JSON_PARSE;
         }
     }
     const cJSON *ver = cJSON_GetObjectItemCaseSensitive(j, "version");
-    if (!ver || !cJSON_IsNumber(ver) || !isfinite(ver->valuedouble) || ver->valuedouble < 0.0 ||
-        floor(ver->valuedouble) != ver->valuedouble || ver->valuedouble > 9007199254740991.0) {
+    uint64_t version = 0;
+    if (!ver || !sio_u64_from_cjson(ver, &version)) {
         sio_error_set(err, SIO_ERR_JSON_PARSE, "Snapshot JSON requires non-negative integer 'version'");
         return SIO_ERR_JSON_PARSE;
     }
@@ -578,7 +669,7 @@ sio_status_t sio_snapshot_from_cjson(const cJSON *j, const sio_snapshot_t **out_
     if (st != SIO_OK) {
         return st;
     }
-    const sio_status_t cst = sio_snapshot_create(&map, (uint64_t)ver->valuedouble, out_snap, err);
+    const sio_status_t cst = sio_snapshot_create(&map, version, out_snap, err);
     sio_kv_map_free(&map);
     return cst;
 }
@@ -616,7 +707,7 @@ sio_status_t sio_snapshot_from_json_string(
         return SIO_ERR_JSON_PARSE;
     }
     *out_snap = NULL;
-    cJSON *root = cJSON_Parse(json_text);
+    cJSON *root = cJSON_ParseWithOpts(json_text, NULL, true);
     if (!root) {
         sio_error_set(err, SIO_ERR_JSON_PARSE, "Invalid snapshot JSON");
         return SIO_ERR_JSON_PARSE;

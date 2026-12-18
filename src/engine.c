@@ -29,7 +29,21 @@ void sio_proposal_free(sio_proposal_t *prop) {
     memset(prop, 0, sizeof(*prop));
 }
 
-static _Thread_local const sio_engine_t *g_dispatching_engine = NULL;
+typedef struct sio_dispatch_frame {
+    const sio_engine_t *engine;
+    struct sio_dispatch_frame *prev;
+} sio_dispatch_frame_t;
+
+static _Thread_local sio_dispatch_frame_t *g_dispatch_stack = NULL;
+
+static bool is_dispatching_engine(const sio_engine_t *engine) {
+    for (const sio_dispatch_frame_t *f = g_dispatch_stack; f != NULL; f = f->prev) {
+        if (f->engine == engine) {
+            return true;
+        }
+    }
+    return false;
+}
 
 static sio_status_t proposal_fail_oom(sio_proposal_t *prop) {
     sio_proposal_fail(prop, "out of memory staging proposal");
@@ -174,15 +188,35 @@ typedef struct {
     size_t invariant_count;
 } sio_compiled_world_t;
 
-typedef struct {
+typedef struct sio_sink_subscription {
     uint64_t id;
     sio_output_sink_fn sink;
     void *user_data;
-} sio_sink_entry_t;
+    atomic_size_t ref_count;
+    bool active;
+    bool in_callback;
+    pthread_t callback_thread;
+    pthread_cond_t done_cond;
+} sio_sink_subscription_t;
+
+static void sink_subscription_retain(sio_sink_subscription_t *sub) {
+    atomic_fetch_add_explicit(&sub->ref_count, 1, memory_order_relaxed);
+}
+
+static void sink_subscription_release(sio_sink_subscription_t *sub) {
+    if (!sub) {
+        return;
+    }
+    if (atomic_fetch_sub_explicit(&sub->ref_count, 1, memory_order_acq_rel) == 1) {
+        pthread_cond_destroy(&sub->done_cond);
+        free(sub);
+    }
+}
 
 struct sio_engine {
     pthread_mutex_t evolve_mutex;
     pthread_mutex_t snapshot_mutex;
+    pthread_mutex_t config_mutex;
     pthread_mutex_t sinks_mutex;
 
     const sio_snapshot_t *published_snapshot;
@@ -190,7 +224,7 @@ struct sio_engine {
     sio_compiled_world_t *compiled_world;
 
     uint64_t next_sink_id;
-    sio_sink_entry_t *sinks;
+    sio_sink_subscription_t **sinks;
     size_t sink_count;
     size_t sink_capacity;
 };
@@ -303,7 +337,12 @@ static sio_status_t compile_world_config(
             compiled_world_release(cw);
             return SIO_ERR_DUPLICATE_ID;
         }
-        sio_str_set_add(&seen_rule_ids, r->id);
+        if (sio_str_set_add(&seen_rule_ids, r->id) != SIO_OK) {
+            sio_error_set(err, SIO_ERR_OOM, "Out of memory tracking rule ids");
+            sio_str_set_free(&seen_rule_ids);
+            compiled_world_release(cw);
+            return SIO_ERR_OOM;
+        }
         if (sio_owned_input_rule_clone(&cw->input_rules[cw->input_rule_count], r) != SIO_OK) {
             sio_str_set_free(&seen_rule_ids);
             compiled_world_release(cw);
@@ -321,7 +360,12 @@ static sio_status_t compile_world_config(
             compiled_world_release(cw);
             return SIO_ERR_DUPLICATE_ID;
         }
-        sio_str_set_add(&seen_rule_ids, r->id);
+        if (sio_str_set_add(&seen_rule_ids, r->id) != SIO_OK) {
+            sio_error_set(err, SIO_ERR_OOM, "Out of memory tracking rule ids");
+            sio_str_set_free(&seen_rule_ids);
+            compiled_world_release(cw);
+            return SIO_ERR_OOM;
+        }
 
         for (size_t w = 0; w < r->writes.count; ++w) {
             if (sio_str_set_contains(&r->depends_on, r->writes.items[w])) {
@@ -357,7 +401,12 @@ static sio_status_t compile_world_config(
             compiled_world_release(cw);
             return SIO_ERR_DUPLICATE_ID;
         }
-        sio_str_set_add(&seen_inv_ids, inv->id);
+        if (sio_str_set_add(&seen_inv_ids, inv->id) != SIO_OK) {
+            sio_error_set(err, SIO_ERR_OOM, "Out of memory tracking invariant ids");
+            sio_str_set_free(&seen_inv_ids);
+            compiled_world_release(cw);
+            return SIO_ERR_OOM;
+        }
         if (sio_owned_invariant_clone(&cw->invariants[cw->invariant_count], inv) != SIO_OK) {
             sio_str_set_free(&seen_inv_ids);
             compiled_world_release(cw);
@@ -505,6 +554,7 @@ sio_engine_t *sio_engine_create(
     }
     pthread_mutex_init(&eng->evolve_mutex, NULL);
     pthread_mutex_init(&eng->snapshot_mutex, NULL);
+    pthread_mutex_init(&eng->config_mutex, NULL);
     pthread_mutex_init(&eng->sinks_mutex, NULL);
     eng->next_sink_id = 1;
 
@@ -559,9 +609,13 @@ void sio_engine_destroy(sio_engine_t *engine) {
     sio_snapshot_release(eng->published_snapshot);
     sio_world_config_destroy(eng->active_config);
     compiled_world_release(eng->compiled_world);
+    for (size_t i = 0; i < eng->sink_count; ++i) {
+        sink_subscription_release(eng->sinks[i]);
+    }
     free(eng->sinks);
     pthread_mutex_destroy(&eng->evolve_mutex);
     pthread_mutex_destroy(&eng->snapshot_mutex);
+    pthread_mutex_destroy(&eng->config_mutex);
     pthread_mutex_destroy(&eng->sinks_mutex);
     free(eng);
 }
@@ -582,9 +636,9 @@ sio_conflict_policy_t sio_engine_conflict_policy(const sio_engine_t *engine) {
         return SIO_CONFLICT_VALUE_MISMATCH;
     }
     sio_engine_t *eng = as_mut_engine(engine);
-    pthread_mutex_lock(&eng->evolve_mutex);
+    pthread_mutex_lock(&eng->config_mutex);
     const sio_conflict_policy_t p = eng->compiled_world->conflict_policy;
-    pthread_mutex_unlock(&eng->evolve_mutex);
+    pthread_mutex_unlock(&eng->config_mutex);
     return p;
 }
 
@@ -593,9 +647,9 @@ size_t sio_engine_input_rule_count(const sio_engine_t *engine) {
         return 0;
     }
     sio_engine_t *eng = as_mut_engine(engine);
-    pthread_mutex_lock(&eng->evolve_mutex);
+    pthread_mutex_lock(&eng->config_mutex);
     const size_t c = eng->compiled_world->input_rule_count;
-    pthread_mutex_unlock(&eng->evolve_mutex);
+    pthread_mutex_unlock(&eng->config_mutex);
     return c;
 }
 
@@ -604,9 +658,9 @@ size_t sio_engine_dependent_rule_count(const sio_engine_t *engine) {
         return 0;
     }
     sio_engine_t *eng = as_mut_engine(engine);
-    pthread_mutex_lock(&eng->evolve_mutex);
+    pthread_mutex_lock(&eng->config_mutex);
     const size_t c = eng->compiled_world->dependent_rule_count;
-    pthread_mutex_unlock(&eng->evolve_mutex);
+    pthread_mutex_unlock(&eng->config_mutex);
     return c;
 }
 
@@ -621,26 +675,26 @@ sio_status_t sio_engine_get_dependent_rule_order(
     *out_count = 0;
 
     sio_engine_t *eng = as_mut_engine(engine);
-    pthread_mutex_lock(&eng->evolve_mutex);
+    pthread_mutex_lock(&eng->config_mutex);
     const size_t n = eng->compiled_world->dependent_rule_count;
     if (n == 0) {
-        pthread_mutex_unlock(&eng->evolve_mutex);
+        pthread_mutex_unlock(&eng->config_mutex);
         return SIO_OK;
     }
     char **arr = (char **)calloc(n, sizeof(char *));
     if (!arr) {
-        pthread_mutex_unlock(&eng->evolve_mutex);
+        pthread_mutex_unlock(&eng->config_mutex);
         return SIO_ERR_OOM;
     }
     for (size_t i = 0; i < n; ++i) {
         arr[i] = sio_strdup(eng->compiled_world->dependent_rules_dag[i].id);
         if (!arr[i]) {
             sio_free_string_array(arr, i);
-            pthread_mutex_unlock(&eng->evolve_mutex);
+            pthread_mutex_unlock(&eng->config_mutex);
             return SIO_ERR_OOM;
         }
     }
-    pthread_mutex_unlock(&eng->evolve_mutex);
+    pthread_mutex_unlock(&eng->config_mutex);
     *out_ids = arr;
     *out_count = n;
     return SIO_OK;
@@ -656,10 +710,14 @@ static sio_status_t commit_updated_config(
         sio_world_config_destroy(next_cfg);
         return st;
     }
-    sio_world_config_destroy(eng->active_config);
-    compiled_world_release(eng->compiled_world);
+    pthread_mutex_lock(&eng->config_mutex);
+    sio_world_config_t *old_cfg = eng->active_config;
+    sio_compiled_world_t *old_cw = eng->compiled_world;
     eng->active_config = next_cfg;
     eng->compiled_world = next_cw;
+    pthread_mutex_unlock(&eng->config_mutex);
+    sio_world_config_destroy(old_cfg);
+    compiled_world_release(old_cw);
     return SIO_OK;
 }
 
@@ -670,7 +728,7 @@ sio_status_t sio_engine_add_input_rule(
     if (!engine) {
         return SIO_ERR_INVALID_ARG;
     }
-    if (g_dispatching_engine == engine) {
+    if (is_dispatching_engine(engine)) {
         sio_error_set(err, SIO_ERR_REENTRANT, "Cannot mutate engine rules synchronously inside OutputSink");
         return SIO_ERR_REENTRANT;
     }
@@ -699,7 +757,7 @@ sio_status_t sio_engine_add_dependent_rule(
     if (!engine) {
         return SIO_ERR_INVALID_ARG;
     }
-    if (g_dispatching_engine == engine) {
+    if (is_dispatching_engine(engine)) {
         sio_error_set(err, SIO_ERR_REENTRANT, "Cannot mutate engine rules synchronously inside OutputSink");
         return SIO_ERR_REENTRANT;
     }
@@ -728,7 +786,7 @@ sio_status_t sio_engine_add_invariant(
     if (!engine) {
         return SIO_ERR_INVALID_ARG;
     }
-    if (g_dispatching_engine == engine) {
+    if (is_dispatching_engine(engine)) {
         sio_error_set(err, SIO_ERR_REENTRANT, "Cannot add invariant synchronously inside OutputSink");
         return SIO_ERR_REENTRANT;
     }
@@ -751,7 +809,7 @@ sio_status_t sio_engine_add_invariant(
 }
 
 void sio_engine_set_conflict_policy(sio_engine_t *engine, sio_conflict_policy_t policy) {
-    if (!engine || g_dispatching_engine == engine) {
+    if (!engine || is_dispatching_engine(engine)) {
         return;
     }
     sio_engine_t *eng = engine;
@@ -769,7 +827,7 @@ sio_status_t sio_engine_remove_rule(sio_engine_t *engine, const char *rule_id, s
     if (!engine || !rule_id) {
         return SIO_ERR_INVALID_ARG;
     }
-    if (g_dispatching_engine == engine) {
+    if (is_dispatching_engine(engine)) {
         sio_error_set(err, SIO_ERR_REENTRANT, "Cannot remove rule synchronously inside OutputSink");
         return SIO_ERR_REENTRANT;
     }
@@ -830,7 +888,7 @@ sio_status_t sio_engine_set_rule_enabled(
     if (!engine || !rule_id) {
         return SIO_ERR_INVALID_ARG;
     }
-    if (g_dispatching_engine == engine) {
+    if (is_dispatching_engine(engine)) {
         sio_error_set(err, SIO_ERR_REENTRANT, "Cannot toggle rule synchronously inside OutputSink");
         return SIO_ERR_REENTRANT;
     }
@@ -872,7 +930,7 @@ sio_status_t sio_engine_reconfigure(
     if (!engine || !new_config) {
         return SIO_ERR_INVALID_ARG;
     }
-    if (g_dispatching_engine == engine) {
+    if (is_dispatching_engine(engine)) {
         sio_error_set(err, SIO_ERR_REENTRANT, "Cannot reconfigure engine synchronously inside OutputSink");
         return SIO_ERR_REENTRANT;
     }
@@ -897,7 +955,16 @@ sio_status_t sio_engine_reconfigure(
     pthread_mutex_unlock(&eng->snapshot_mutex);
 
     const sio_snapshot_t *seeded = NULL;
-    st = seed_defaults(cur, next_cfg, sio_snapshot_version(cur) + 1, &seeded, err);
+    const uint64_t cur_version = sio_snapshot_version(cur);
+    if (cur_version == UINT64_MAX) {
+        sio_error_set(err, SIO_ERR_VERSION_EXHAUSTED, "Snapshot version exhausted during reconfigure");
+        sio_snapshot_release(cur);
+        sio_world_config_destroy(next_cfg);
+        compiled_world_release(next_cw);
+        pthread_mutex_unlock(&eng->evolve_mutex);
+        return SIO_ERR_VERSION_EXHAUSTED;
+    }
+    st = seed_defaults(cur, next_cfg, cur_version + 1, &seeded, err);
     sio_snapshot_release(cur);
     if (st != SIO_OK) {
         sio_world_config_destroy(next_cfg);
@@ -912,10 +979,14 @@ sio_status_t sio_engine_reconfigure(
     pthread_mutex_unlock(&eng->snapshot_mutex);
     sio_snapshot_release(old_snap);
 
-    sio_world_config_destroy(eng->active_config);
-    compiled_world_release(eng->compiled_world);
+    pthread_mutex_lock(&eng->config_mutex);
+    sio_world_config_t *old_cfg = eng->active_config;
+    sio_compiled_world_t *old_cw = eng->compiled_world;
     eng->active_config = next_cfg;
     eng->compiled_world = next_cw;
+    pthread_mutex_unlock(&eng->config_mutex);
+    sio_world_config_destroy(old_cfg);
+    compiled_world_release(old_cw);
 
     pthread_mutex_unlock(&eng->evolve_mutex);
     return SIO_OK;
@@ -941,19 +1012,36 @@ uint64_t sio_engine_add_output_sink(sio_engine_t *engine, sio_output_sink_fn sin
         return 0;
     }
     sio_engine_t *eng = engine;
+    sio_sink_subscription_t *sub = (sio_sink_subscription_t *)calloc(1, sizeof(*sub));
+    if (!sub) {
+        return 0;
+    }
+    atomic_init(&sub->ref_count, 1);
+    sub->sink = sink;
+    sub->user_data = user_data;
+    sub->active = true;
+    if (pthread_cond_init(&sub->done_cond, NULL) != 0) {
+        free(sub);
+        return 0;
+    }
+
     pthread_mutex_lock(&eng->sinks_mutex);
     if (eng->sink_count == eng->sink_capacity) {
         const size_t new_cap = eng->sink_capacity == 0 ? 4 : eng->sink_capacity * 2;
-        sio_sink_entry_t *arr = (sio_sink_entry_t *)realloc(eng->sinks, new_cap * sizeof(sio_sink_entry_t));
+        sio_sink_subscription_t **arr = (sio_sink_subscription_t **)realloc(
+            eng->sinks, new_cap * sizeof(sio_sink_subscription_t *));
         if (!arr) {
             pthread_mutex_unlock(&eng->sinks_mutex);
+            pthread_cond_destroy(&sub->done_cond);
+            free(sub);
             return 0;
         }
         eng->sinks = arr;
         eng->sink_capacity = new_cap;
     }
     const uint64_t id = eng->next_sink_id++;
-    eng->sinks[eng->sink_count++] = (sio_sink_entry_t){id, sink, user_data};
+    sub->id = id;
+    eng->sinks[eng->sink_count++] = sub;
     pthread_mutex_unlock(&eng->sinks_mutex);
     return id;
 }
@@ -965,15 +1053,31 @@ void sio_engine_remove_output_sink(sio_engine_t *engine, uint64_t sink_id) {
     sio_engine_t *eng = engine;
     pthread_mutex_lock(&eng->sinks_mutex);
     for (size_t i = 0; i < eng->sink_count; ++i) {
-        if (eng->sinks[i].id == sink_id) {
+        if (eng->sinks[i]->id == sink_id) {
+            sio_sink_subscription_t *sub = eng->sinks[i];
+            sub->active = false;
             if (i + 1 < eng->sink_count) {
                 memmove(
                     &eng->sinks[i],
                     &eng->sinks[i + 1],
-                    (eng->sink_count - i - 1) * sizeof(sio_sink_entry_t));
+                    (eng->sink_count - i - 1) * sizeof(sio_sink_subscription_t *));
             }
             eng->sink_count--;
-            break;
+            const bool self_removal =
+                sub->in_callback && pthread_equal(sub->callback_thread, pthread_self());
+            if (!self_removal) {
+                while (sub->in_callback) {
+                    pthread_cond_wait(&sub->done_cond, &eng->sinks_mutex);
+                }
+            }
+            pthread_mutex_unlock(&eng->sinks_mutex);
+            /* Drop the engine registry reference. In-flight dispatch holds
+               its own reference, so the subscription object itself stays
+               alive; its user_data is now safe to release for non-self
+               removal, and for self-removal after the current callback
+               returns no further callback will observe it. */
+            sink_subscription_release(sub);
+            return;
         }
     }
     pthread_mutex_unlock(&eng->sinks_mutex);
@@ -1030,6 +1134,31 @@ static sio_status_t ledger_push(
     }
     l->count++;
     return SIO_OK;
+}
+
+static sio_status_t ledger_upsert(
+    proposal_ledger_t *l,
+    const char *key,
+    const char *rule_id,
+    sio_write_op_t op,
+    const sio_value_t *value) {
+    /* A rule's repeated write to one key is one effective proposal (its last
+       write), matching the staging/last-write-wins semantics. Keeping every
+       intermediate write in the ledger made another rule's matching final
+       value look like a conflict. */
+    for (size_t i = 0; i < l->count; ++i) {
+        if (strcmp(l->items[i].key, key) == 0 && strcmp(l->items[i].rule_id, rule_id) == 0) {
+            sio_value_t copy;
+            if (sio_value_copy(&copy, value) != SIO_OK) {
+                return SIO_ERR_OOM;
+            }
+            sio_value_free(&l->items[i].value);
+            l->items[i].op = op;
+            l->items[i].value = copy;
+            return SIO_OK;
+        }
+    }
+    return ledger_push(l, key, rule_id, op, value);
 }
 
 static sio_status_t push_conflict(
@@ -1116,6 +1245,10 @@ static sio_status_t run_evolution_step(
         return SIO_ERR_INVALID_ARG;
     }
 
+    if (sio_snapshot_version(current) == UINT64_MAX) {
+        sio_error_set(&res->error, SIO_ERR_VERSION_EXHAUSTED, "Snapshot version space exhausted");
+        return SIO_ERR_VERSION_EXHAUSTED;
+    }
     const uint64_t candidate_version = sio_snapshot_version(current) + 1;
 
     proposal_ledger_t ledger = {0};
@@ -1167,6 +1300,18 @@ static sio_status_t run_evolution_step(
                             w->key);                                                                   \
                     }                                                                                  \
                 }                                                                                      \
+                /* A rule's repeated writes to one key are one effective proposal:  */                  \
+                /* only its final write participates in cross-rule conflict checks. */                  \
+                bool superseded = false;                                                               \
+                for (size_t wj = wi + 1; wj < (prop_ptr)->write_count; ++wj) {                         \
+                    if (strcmp((prop_ptr)->writes[wj].key, w->key) == 0) {                            \
+                        superseded = true;                                                             \
+                        break;                                                                         \
+                    }                                                                                  \
+                }                                                                                      \
+                if (superseded) {                                                                      \
+                    continue;                                                                          \
+                }                                                                                      \
                 bool conflicted_now = false;                                                           \
                 for (size_t li = 0; li < ledger.count; ++li) {                                         \
                     const recorded_proposal_t *prev = &ledger.items[li];                                \
@@ -1184,7 +1329,7 @@ static sio_status_t run_evolution_step(
                     conflicted_now = true;                                                             \
                 }                                                                                      \
             }                                                                                          \
-            if (ledger_push(&ledger, w->key, (rule_id_str), w->op, &w->value) != SIO_OK) {             \
+            if (ledger_upsert(&ledger, w->key, (rule_id_str), w->op, &w->value) != SIO_OK) {           \
                 ABORT_STEP(SIO_ERR_OOM, "Out of memory recording proposal");                            \
             }                                                                                          \
             if (!conflicted_now && !sio_str_set_contains(&conflicted_keys, w->key)) {                  \
@@ -1403,7 +1548,7 @@ sio_status_t sio_engine_evolve(
     if (!engine || !out_result) {
         return SIO_ERR_INVALID_ARG;
     }
-    if (g_dispatching_engine == engine) {
+    if (is_dispatching_engine(engine)) {
         memset(out_result, 0, sizeof(*out_result));
         out_result->snapshot = sio_engine_snapshot(engine);
         sio_error_set(
@@ -1420,7 +1565,9 @@ sio_status_t sio_engine_evolve(
     const sio_snapshot_t *current = sio_snapshot_retain(eng->published_snapshot);
     pthread_mutex_unlock(&eng->snapshot_mutex);
 
+    pthread_mutex_lock(&eng->config_mutex);
     sio_compiled_world_t *world = compiled_world_retain(eng->compiled_world);
+    pthread_mutex_unlock(&eng->config_mutex);
     const sio_status_t st = run_evolution_step(current, world, input, out_result);
     compiled_world_release(world);
 
@@ -1430,23 +1577,32 @@ sio_status_t sio_engine_evolve(
         return st;
     }
 
-    /* Pre-copy sinks before Step 7 commit so sink-allocation OOM rolls back cleanly. */
-    pthread_mutex_lock(&eng->sinks_mutex);
-    const size_t scount = eng->sink_count;
-    sio_sink_entry_t *sinks_copy = NULL;
-    if (scount > 0 && out_result->output_count > 0) {
-        sinks_copy = (sio_sink_entry_t *)malloc(scount * sizeof(sio_sink_entry_t));
-        if (!sinks_copy) {
-            pthread_mutex_unlock(&eng->sinks_mutex);
-            sio_evolution_result_free(out_result);
-            out_result->snapshot = current;
-            sio_error_set(&out_result->error, SIO_ERR_OOM, "Out of memory copying output sinks");
-            pthread_mutex_unlock(&eng->evolve_mutex);
-            return SIO_ERR_OOM;
+    /* Pre-retain sink subscriptions before Step 7 commit so allocation
+       failure still rolls back cleanly. The registry may change while
+       callbacks run; active flags decide whether a retained subscription
+       may still be invoked. */
+    sio_sink_subscription_t **sinks_copy = NULL;
+    size_t scount = 0;
+    if (out_result->output_count > 0) {
+        pthread_mutex_lock(&eng->sinks_mutex);
+        scount = eng->sink_count;
+        if (scount > 0) {
+            sinks_copy = (sio_sink_subscription_t **)calloc(scount, sizeof(*sinks_copy));
+            if (!sinks_copy) {
+                pthread_mutex_unlock(&eng->sinks_mutex);
+                sio_evolution_result_free(out_result);
+                out_result->snapshot = current;
+                sio_error_set(&out_result->error, SIO_ERR_OOM, "Out of memory retaining output sinks");
+                pthread_mutex_unlock(&eng->evolve_mutex);
+                return SIO_ERR_OOM;
+            }
+            for (size_t i = 0; i < scount; ++i) {
+                sinks_copy[i] = eng->sinks[i];
+                sink_subscription_retain(sinks_copy[i]);
+            }
         }
-        memcpy(sinks_copy, eng->sinks, scount * sizeof(sio_sink_entry_t));
+        pthread_mutex_unlock(&eng->sinks_mutex);
     }
-    pthread_mutex_unlock(&eng->sinks_mutex);
     sio_snapshot_release(current);
 
     /* Step 7: Atomically publish new snapshot */
@@ -1458,14 +1614,36 @@ sio_status_t sio_engine_evolve(
 
     /* Step 8: Publish outputs strictly after snapshot commit with re-entrancy guard */
     if (sinks_copy) {
-        const sio_engine_t *prev_dispatching = g_dispatching_engine;
-        g_dispatching_engine = engine;
+        sio_dispatch_frame_t frame;
+        frame.engine = engine;
+        frame.prev = g_dispatch_stack;
+        g_dispatch_stack = &frame;
         for (size_t oi = 0; oi < out_result->output_count; ++oi) {
             for (size_t si = 0; si < scount; ++si) {
-                sinks_copy[si].sink(&out_result->outputs[oi], sinks_copy[si].user_data);
+                sio_sink_subscription_t *sub = sinks_copy[si];
+                sio_output_sink_fn sink = NULL;
+                void *user_data = NULL;
+                pthread_mutex_lock(&eng->sinks_mutex);
+                if (sub->active) {
+                    sub->in_callback = true;
+                    sub->callback_thread = pthread_self();
+                    sink = sub->sink;
+                    user_data = sub->user_data;
+                }
+                pthread_mutex_unlock(&eng->sinks_mutex);
+                if (sink) {
+                    sink(&out_result->outputs[oi], user_data);
+                    pthread_mutex_lock(&eng->sinks_mutex);
+                    sub->in_callback = false;
+                    pthread_cond_broadcast(&sub->done_cond);
+                    pthread_mutex_unlock(&eng->sinks_mutex);
+                }
             }
         }
-        g_dispatching_engine = prev_dispatching;
+        g_dispatch_stack = frame.prev;
+        for (size_t i = 0; i < scount; ++i) {
+            sink_subscription_release(sinks_copy[i]);
+        }
         free(sinks_copy);
     }
 
@@ -1508,9 +1686,9 @@ sio_status_t sio_engine_replay(
     memset(out_result, 0, sizeof(*out_result));
 
     sio_engine_t *eng = as_mut_engine(engine);
-    pthread_mutex_lock(&eng->evolve_mutex);
+    pthread_mutex_lock(&eng->config_mutex);
     sio_compiled_world_t *world = compiled_world_retain(eng->compiled_world);
-    pthread_mutex_unlock(&eng->evolve_mutex);
+    pthread_mutex_unlock(&eng->config_mutex);
 
     out_result->all_committed = true;
     out_result->initial_snapshot = sio_snapshot_retain(initial_snapshot);

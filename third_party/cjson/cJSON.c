@@ -542,8 +542,10 @@ static void update_offset(printbuffer * const buffer)
 /* securely comparison of floating-point variables */
 static cJSON_bool compare_double(double a, double b)
 {
-    double maxVal = fabs(a) > fabs(b) ? fabs(a) : fabs(b);
-    return (fabs(a - b) <= maxVal * DBL_EPSILON);
+    /* The 15-digit candidate is usable only if it parses back to the exact
+       same double. A relative epsilon accepts neighboring doubles and makes
+       JSON serialization lossy. */
+    return a == b;
 }
 
 /* Render the number nicely from the given item into a string. */
@@ -672,6 +674,14 @@ static unsigned char utf16_literal_to_utf8(const unsigned char * const input_poi
 
     /* get the first utf16 sequence */
     first_code = parse_hex4(first_sequence + 2);
+
+    /* An embedded U+0000 cannot be represented by the NUL-terminated
+       strings used throughout cJSON/SIO; accepting it silently truncates
+       both object keys and string values. */
+    if (first_code == 0)
+    {
+        goto fail;
+    }
 
     /* check that the code is valid */
     if (((first_code >= 0xDC00) && (first_code <= 0xDFFF)))

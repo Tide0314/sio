@@ -1,8 +1,8 @@
-# SIO — Snapshot-Input-Output (`v0.1 Experimental C11 Prototype`)
+# SIO — Snapshot-Input-Output (`v0.2 Experimental C11 Prototype`)
 
 [![CI](https://github.com/Tide0314/sio/actions/workflows/ci.yml/badge.svg)](https://github.com/Tide0314/sio/actions/workflows/ci.yml)
 
-> **Status**: Experimental architectural prototype (`v0.1`, MIT License). Validated on Linux (`-std=c11 -Wall -Wextra -Wpedantic -Werror`) under ASan/UBSan/LSan and ThreadSanitizer.
+> **Status**: Experimental architectural prototype (`v0.2`, MIT License). Validated on Linux (`-std=c11 -Wall -Wextra -Wpedantic -Werror`) under ASan/UBSan/LSan and ThreadSanitizer.
 
 SIO is an experimental **pure C11** software architecture that models an application as a **logical world** existing as an immutable snapshot, receiving external influences (`sio_input_t`), evolving deterministically according to defined laws (`F`), and producing external effects (`sio_output_t`).
 
@@ -64,7 +64,8 @@ sio/
 │   ├── multi_world_timer/       # Multi-world Output->Input composition + explicit timer retries
 │   └── epoll_gateway/           # Real Linux epoll + timerfd + socketpair zero-malloc shell
 └── tests/
-    └── test_sio.c               # 16 CTest suites (including static world, WAL recovery & TSan)
+    ├── consumer/                # Installed-package find_package() smoke consumer
+    └── test_sio.c               # 23 CTest suites (callbacks, exact values, WAL recovery, static world & TSan)
 ```
 
 ---
@@ -93,6 +94,36 @@ cmake --install build --prefix /usr/local
 ./build/sio_multi_world_timer
 ./build/sio_epoll_gateway
 ```
+
+### Durability, Typed JSON & Callback Lifetimes (v0.2)
+
+- **Exact values on the wire**: snapshot/input/output/replay JSON uses schema v2.
+  Numeric scalars are typed envelopes (`{"$type":"i64","$value":"..."}` and
+  `{"$type":"f64","$value":"<16 hex IEEE-754 bits>"}`), so `SIO_VAL_INT`,
+  `SIO_VAL_DOUBLE`, the sign of zero, NaN payloads and the full `uint64_t` snapshot
+  version round-trip exactly. Legacy v1 documents are still accepted for reading;
+  their plain JSON numbers follow the old numeric inference rules. Declarative
+  config JSON keeps accepting plain numbers and can also use typed envelopes.
+- **WAL + checkpoint watermark**: WAL frames (`SIOW` v2) carry a WAL generation id
+  and a monotonic sequence number. In a checkpoint+WAL workflow, save checkpoints
+  with `sio_persist_save_checkpoint(path, snapshot, wal, &err)`; the watermark
+  (generation + last sequence reflected in the snapshot) prevents recovery from
+  replaying non-idempotent inputs twice. `sio_wal_truncate()` starts a new WAL
+  generation after a durable checkpoint. A torn final WAL record is repaired by
+  truncation during recovery/open; a WAL input that does not commit aborts
+  recovery instead of being silently counted as recovered. WAL files written by
+  v0.1 use the old frame format and must not be mixed with v0.2.
+- **Callback ownership**: the call that removes an output sink waits for that
+  subscription's in-flight callback from another thread, and a sink may remove
+  itself in its own callback; no later output in that dispatch observes the
+  removed sink. Concurrent duplicate removal of the same id must be serialized
+  by one owner. `user_data` with a
+  `destroy_user_data` hook must also provide `clone_user_data` (or neither hook
+  for a borrowed pointer).
+- **Static world snapshot lifetime**: the zero-malloc world retains only two
+  generations. A borrowed snapshot pointer is valid through the first subsequent
+  successful commit and is overwritten by the second; copy it if it must live
+  longer.
 
 ---
 

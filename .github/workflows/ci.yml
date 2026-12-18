@@ -23,7 +23,7 @@ jobs:
           - name: gcc-asan-ubsan
             cc: gcc
             build_type: Debug
-            cflags: "-fsanitize=address,undefined -fno-omit-frame-pointer"
+            cflags: "-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer"
           - name: gcc-tsan
             cc: gcc
             build_type: Debug
@@ -68,3 +68,11 @@ jobs:
             ./build/sio_multi_world_timer
             ./build/sio_epoll_gateway
           fi
+
+      - name: Install and consume package
+        if: matrix.name == 'gcc-release'
+        run: |
+          cmake --install build --prefix "$PWD/_install"
+          cmake -S tests/consumer -B consumer-build -DCMAKE_PREFIX_PATH="$PWD/_install"
+          cmake --build consumer-build
+          ./consumer-build/sio_consumer

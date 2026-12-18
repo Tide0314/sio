@@ -1,6 +1,7 @@
 #include "internal.h"
 
 #include <math.h>
+#include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -337,8 +338,16 @@ bool sio_value_equals(const sio_value_t *a, const sio_value_t *b) {
             return a->as.bool_val == b->as.bool_val;
         case SIO_VAL_INT:
             return a->as.int_val == b->as.int_val;
-        case SIO_VAL_DOUBLE:
-            return a->as.double_val == b->as.double_val;
+        case SIO_VAL_DOUBLE: {
+            /* Compare normalized bit patterns: -0.0 == +0.0, and identical
+               NaN payloads compare equal. This matches the digest contract. */
+            double da = (a->as.double_val == 0.0) ? 0.0 : a->as.double_val;
+            double db = (b->as.double_val == 0.0) ? 0.0 : b->as.double_val;
+            uint64_t ba = 0, bb = 0;
+            memcpy(&ba, &da, sizeof(ba));
+            memcpy(&bb, &db, sizeof(bb));
+            return ba == bb;
+        }
         case SIO_VAL_STRING: {
             const char *sa = a->as.str_val ? a->as.str_val : "";
             const char *sb = b->as.str_val ? b->as.str_val : "";
@@ -483,16 +492,18 @@ sio_status_t sio_kv_map_set(sio_kv_map_t *map, const char *key, const sio_value_
     if (val->kind == SIO_VAL_STRING && !val->as.str_val) {
         return SIO_ERR_OOM;
     }
+    /* Copy val before touching map storage: val may alias an entry in this
+       same map, and the upcoming realloc/memmove would invalidate it. */
+    sio_value_t val_copy;
+    const sio_status_t copy_st = sio_value_copy(&val_copy, val);
+    if (copy_st != SIO_OK) {
+        return copy_st;
+    }
     bool found = false;
     const size_t pos = kv_map_lower_bound(map, key, &found);
     if (found) {
-        sio_value_t copy;
-        const sio_status_t st = sio_value_copy(&copy, val);
-        if (st != SIO_OK) {
-            return st;
-        }
         sio_value_free(&map->items[pos].value);
-        map->items[pos].value = copy;
+        map->items[pos].value = val_copy;
         return SIO_OK;
     }
 
@@ -500,6 +511,7 @@ sio_status_t sio_kv_map_set(sio_kv_map_t *map, const char *key, const sio_value_
         const size_t new_cap = map->capacity == 0 ? 8 : map->capacity * 2;
         sio_kv_entry_t *new_items = (sio_kv_entry_t *)realloc(map->items, new_cap * sizeof(sio_kv_entry_t));
         if (!new_items) {
+            sio_value_free(&val_copy);
             return SIO_ERR_OOM;
         }
         map->items = new_items;
@@ -508,11 +520,7 @@ sio_status_t sio_kv_map_set(sio_kv_map_t *map, const char *key, const sio_value_
 
     char *key_copy = sio_strdup(key);
     if (!key_copy) {
-        return SIO_ERR_OOM;
-    }
-    sio_value_t val_copy;
-    if (sio_value_copy(&val_copy, val) != SIO_OK) {
-        free(key_copy);
+        sio_value_free(&val_copy);
         return SIO_ERR_OOM;
     }
 
@@ -605,14 +613,83 @@ cJSON *sio_value_to_cjson(const sio_value_t *v) {
             return cJSON_CreateNull();
         case SIO_VAL_BOOL:
             return cJSON_CreateBool(v->as.bool_val);
-        case SIO_VAL_INT:
-            return cJSON_CreateNumber((double)v->as.int_val);
-        case SIO_VAL_DOUBLE:
-            return cJSON_CreateNumber(v->as.double_val);
+        case SIO_VAL_INT: {
+            char buf[32];
+            snprintf(buf, sizeof(buf), "%lld", (long long)v->as.int_val);
+            cJSON *obj = cJSON_CreateObject();
+            if (!obj ||
+                cJSON_AddStringToObject(obj, "$type", "i64") == NULL ||
+                cJSON_AddStringToObject(obj, "$value", buf) == NULL) {
+                cJSON_Delete(obj);
+                return NULL;
+            }
+            return obj;
+        }
+        case SIO_VAL_DOUBLE: {
+            uint64_t bits = 0;
+            memcpy(&bits, &v->as.double_val, sizeof(bits));
+            char buf[32];
+            snprintf(buf, sizeof(buf), "%016llx", (unsigned long long)bits);
+            cJSON *obj = cJSON_CreateObject();
+            if (!obj ||
+                cJSON_AddStringToObject(obj, "$type", "f64") == NULL ||
+                cJSON_AddStringToObject(obj, "$value", buf) == NULL) {
+                cJSON_Delete(obj);
+                return NULL;
+            }
+            return obj;
+        }
         case SIO_VAL_STRING:
             return cJSON_CreateString(v->as.str_val ? v->as.str_val : "");
     }
     return cJSON_CreateNull();
+}
+
+static bool is_decimal_i64(const char *s, int64_t *out) {
+    if (!s || s[0] == '\0') {
+        return false;
+    }
+    size_t i = 0;
+    if (s[0] == '-') {
+        i = 1;
+    }
+    if (s[i] == '\0') {
+        return false;
+    }
+    for (; s[i] != '\0'; ++i) {
+        if (s[i] < '0' || s[i] > '9') {
+            return false;
+        }
+    }
+    errno = 0;
+    char *end = NULL;
+    const long long value = strtoll(s, &end, 10);
+    if (errno == ERANGE || end == s || *end != '\0') {
+        return false;
+    }
+    *out = (int64_t)value;
+    return true;
+}
+
+static bool is_f64_bits(const char *s, double *out) {
+    if (!s || strlen(s) != 16) {
+        return false;
+    }
+    for (size_t i = 0; i < 16; ++i) {
+        const char c = s[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
+            return false;
+        }
+    }
+    errno = 0;
+    char *end = NULL;
+    const unsigned long long value = strtoull(s, &end, 16);
+    if (errno == ERANGE || end == s || *end != '\0') {
+        return false;
+    }
+    const uint64_t bits = (uint64_t)value;
+    memcpy(out, &bits, sizeof(*out));
+    return true;
 }
 
 sio_status_t sio_value_from_cjson(const cJSON *j, sio_value_t *out, sio_error_t *err) {
@@ -650,8 +727,85 @@ sio_status_t sio_value_from_cjson(const cJSON *j, sio_value_t *out, sio_error_t 
         }
         return SIO_OK;
     }
+    if (cJSON_IsObject(j)) {
+        const cJSON *type = cJSON_GetObjectItemCaseSensitive(j, "$type");
+        const cJSON *raw = cJSON_GetObjectItemCaseSensitive(j, "$value");
+        if (cJSON_GetArraySize(j) != 2 || !cJSON_IsString(type) || !cJSON_IsString(raw)) {
+            sio_error_set(err, SIO_ERR_JSON_PARSE, "Unsupported JSON object for sio_value_t");
+            return SIO_ERR_JSON_PARSE;
+        }
+        if (strcmp(type->valuestring, "i64") == 0) {
+            int64_t value = 0;
+            if (!is_decimal_i64(raw->valuestring, &value)) {
+                sio_error_set(err, SIO_ERR_JSON_PARSE, "Invalid typed i64 scalar");
+                return SIO_ERR_JSON_PARSE;
+            }
+            *out = sio_value_int(value);
+            return SIO_OK;
+        }
+        if (strcmp(type->valuestring, "f64") == 0) {
+            double value = 0.0;
+            if (!is_f64_bits(raw->valuestring, &value)) {
+                sio_error_set(err, SIO_ERR_JSON_PARSE, "Invalid typed f64 scalar");
+                return SIO_ERR_JSON_PARSE;
+            }
+            *out = sio_value_double(value);
+            return SIO_OK;
+        }
+        sio_error_set(err, SIO_ERR_JSON_PARSE, "Unknown typed scalar '$type'");
+        return SIO_ERR_JSON_PARSE;
+    }
     sio_error_set(err, SIO_ERR_JSON_PARSE, "Unsupported JSON type for sio_value_t (expected scalar)");
     return SIO_ERR_JSON_PARSE;
+}
+
+bool sio_cjson_add_take(cJSON *object, const char *key, cJSON *item) {
+    if (!object || !key || !item) {
+        cJSON_Delete(item);
+        return false;
+    }
+    if (!cJSON_AddItemToObject(object, key, item)) {
+        cJSON_Delete(item);
+        return false;
+    }
+    return true;
+}
+
+bool sio_u64_from_decimal(const char *s, uint64_t *out) {
+    if (!s || s[0] == '\0' || !out) {
+        return false;
+    }
+    for (size_t i = 0; s[i] != '\0'; ++i) {
+        if (s[i] < '0' || s[i] > '9') {
+            return false;
+        }
+    }
+    errno = 0;
+    char *end = NULL;
+    const unsigned long long value = strtoull(s, &end, 10);
+    if (errno == ERANGE || end == s || *end != '\0') {
+        return false;
+    }
+    *out = (uint64_t)value;
+    return true;
+}
+
+bool sio_u64_from_cjson(const cJSON *j, uint64_t *out) {
+    if (!j || !out) {
+        return false;
+    }
+    if (cJSON_IsString(j)) {
+        return sio_u64_from_decimal(j->valuestring, out);
+    }
+    if (cJSON_IsNumber(j)) {
+        const double d = j->valuedouble;
+        if (!isfinite(d) || d < 0.0 || floor(d) != d || d > 9007199254740991.0) {
+            return false;
+        }
+        *out = (uint64_t)d;
+        return true;
+    }
+    return false;
 }
 
 cJSON *sio_kv_map_to_cjson(const sio_kv_map_t *map) {
@@ -664,8 +818,7 @@ cJSON *sio_kv_map_to_cjson(const sio_kv_map_t *map) {
     }
     for (size_t i = 0; i < map->count; ++i) {
         cJSON *val = sio_value_to_cjson(&map->items[i].value);
-        if (!val || !cJSON_AddItemToObject(obj, map->items[i].key, val)) {
-            cJSON_Delete(val);
+        if (!sio_cjson_add_take(obj, map->items[i].key, val)) {
             cJSON_Delete(obj);
             return NULL;
         }
