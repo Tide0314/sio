@@ -524,6 +524,50 @@ static void fnv_feed_value(uint64_t *h1, uint64_t *h2, const sio_value_t *v) {
     }
 }
 
+/* Allocation-free global-order fallback used only when the shard-cursor table
+   cannot be allocated. Each step binary-searches the first key greater than
+   the previous hash-order key in every shard and takes the smallest one. This
+   yields exactly the same global strcmp order as the cursor merge (and the
+   legacy sorted-map digest), at the cost of extra comparisons under OOM. */
+static void hash_entries_global_order_noalloc(
+    const sio_snapshot_t *snap, uint64_t *h1, uint64_t *h2, size_t remaining) {
+    const char *previous_key = NULL;
+    while (remaining > 0) {
+        size_t best_shard = snap->shard_count;
+        const sio_kv_entry_t *best = NULL;
+        for (size_t i = 0; i < snap->shard_count; ++i) {
+            const sio_shard_t *sh = snap->shards[i];
+            size_t lo = 0;
+            size_t hi = sh->entries.count;
+            while (lo < hi) {
+                const size_t mid = lo + (hi - lo) / 2;
+                const bool after = previous_key == NULL ||
+                                   strcmp(sh->entries.items[mid].key, previous_key) > 0;
+                if (after) {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            if (lo < sh->entries.count) {
+                const sio_kv_entry_t *candidate = &sh->entries.items[lo];
+                if (best == NULL || strcmp(candidate->key, best->key) < 0) {
+                    best = candidate;
+                    best_shard = i;
+                }
+            }
+        }
+        if (best == NULL) {
+            break;
+        }
+        (void)best_shard;
+        fnv_feed_str(h1, h2, best->key);
+        fnv_feed_value(h1, h2, &best->value);
+        previous_key = best->key;
+        remaining--;
+    }
+}
+
 static void hash_entries_global_order(const sio_snapshot_t *snap, uint64_t *h1, uint64_t *h2) {
     if (!snap || snap->total_keys == 0) {
         return;
@@ -537,16 +581,7 @@ static void hash_entries_global_order(const sio_snapshot_t *snap, uint64_t *h1, 
     if (snap->shard_count > (sizeof(stack_cursors) / sizeof(stack_cursors[0]))) {
         cursors = (size_t *)calloc(snap->shard_count, sizeof(size_t));
         if (!cursors) {
-            /* A digest has no error channel. Under OOM at least hash every
-               entry in a deterministic content-dependent order rather than
-               emitting a fixed empty-state fingerprint. */
-            for (size_t i = 0; i < snap->shard_count; ++i) {
-                const sio_shard_t *sh = snap->shards[i];
-                for (size_t j = 0; j < sh->entries.count; ++j) {
-                    fnv_feed_str(h1, h2, sh->entries.items[j].key);
-                    fnv_feed_value(h1, h2, &sh->entries.items[j].value);
-                }
-            }
+            hash_entries_global_order_noalloc(snap, h1, h2, snap->total_keys);
             return;
         }
         heap_cursors = true;

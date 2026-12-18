@@ -84,7 +84,8 @@ static void fuzz_tape(const char *text) {
             abort();
         }
         if (!sio_snapshot_equals(tape.initial_snapshot, round_trip.initial_snapshot) ||
-            tape.input_count != round_trip.input_count) {
+            tape.input_count != round_trip.input_count ||
+            strcmp(tape.config_digest, round_trip.config_digest) != 0) {
             abort();
         }
         for (size_t i = 0; i < tape.input_count; ++i) {

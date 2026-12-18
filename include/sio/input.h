@@ -24,6 +24,9 @@ typedef struct {
     sio_input_t *inputs;
     size_t input_count;
     size_t input_capacity;
+    /* Empty for a legacy/unbound tape; otherwise the 32-hex config digest
+       captured by sio_replay_tape_bind_engine(). */
+    char config_digest[33];
 } sio_replay_tape_t;
 
 sio_status_t sio_input_init(

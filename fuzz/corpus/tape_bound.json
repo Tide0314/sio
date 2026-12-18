@@ -1,0 +1,1 @@
+{"schema":"sio.replay.v2","initial_snapshot":{"schema":"sio.snapshot.v2","version":"0","state":{"x":{"$type":"i64","$value":"1"}}},"inputs":[{"schema":"sio.input.v2","type":"evt","payload":{"b":true}}],"config_digest":"0123456789abcdef0123456789abcdef"}
