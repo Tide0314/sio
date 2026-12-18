@@ -274,6 +274,24 @@ sio_status_t sio_static_world_evolve(
     sio_static_result_t *out_result);
 
 /*
+ * Low-stack variant: staging arrays (~17 KB at default SIO_STATIC_MAX_* limits)
+ * live in caller-provided scratch instead of the calling thread's stack.
+ * scratch must be suitably aligned (max_align_t) and at least
+ * sio_static_world_scratch_size() bytes; contents are overwritten on each call.
+ * The scratch must not be shared by concurrent calls on the same or different
+ * worlds. Semantics, re-entrancy guards and result lifetime are identical to
+ * sio_static_world_evolve(). Keep using sio_static_world_evolve() when stack
+ * space is not constrained.
+ */
+size_t sio_static_world_scratch_size(void);
+sio_status_t sio_static_world_evolve_with_scratch(
+    sio_static_world_t *world,
+    const sio_static_input_t *input,
+    sio_static_result_t *out_result,
+    void *scratch,
+    size_t scratch_size);
+
+/*
  * Pure deterministic replay using caller-provided replay buffers (zero malloc).
  * The three replay buffers must have pairwise disjoint whole [ptr, ptr+state_size) ranges,
  * and initial_state may equal a replay buffer start but must not partially overlap one.

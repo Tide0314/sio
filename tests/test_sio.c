@@ -936,7 +936,8 @@ static void test_deterministic_replay(void) {
     sio_engine_add_output_sink(live, test_sink_cb, &live_outputs);
 
     sio_replay_tape_t tape;
-    sio_replay_tape_init(&tape, s0);
+    SIO_ASSERT(sio_replay_tape_init(&tape, s0) == SIO_OK);
+    SIO_ASSERT(sio_replay_tape_bind_engine(&tape, live) == SIO_OK);
 
     sio_kv_map_t fp;
     sio_kv_map_init(&fp);
@@ -966,6 +967,14 @@ static void test_deterministic_replay(void) {
     sio_free_string(tape_json);
 
     sio_engine_t *rep_eng = sio_examples_smart_light_world(&err);
+    SIO_ASSERT_STREQ(restored_tape.config_digest, tape.config_digest);
+    sio_engine_t *empty_eng = sio_engine_create(NULL, NULL, &err);
+    SIO_ASSERT(empty_eng != NULL);
+    sio_replay_result_t rep_bad;
+    SIO_ASSERT_EQ_INT(sio_engine_replay_tape(empty_eng, &restored_tape, &rep_bad),
+                      SIO_ERR_CONFIG_MISMATCH);
+    SIO_ASSERT_EQ_INT(rep_bad.all_committed, 0);
+    sio_engine_destroy(empty_eng);
     sio_replay_result_t rep1, rep2;
     SIO_ASSERT(sio_engine_replay_tape(rep_eng, &restored_tape, &rep1) == SIO_OK);
     SIO_ASSERT(sio_engine_replay_tape(rep_eng, &restored_tape, &rep2) == SIO_OK);
@@ -1146,6 +1155,67 @@ static void test_sink_reentrancy_guard(void) {
     sio_evolution_result_free(&res);
     sio_input_free(&in);
     sio_engine_destroy(engine);
+}
+
+typedef struct {
+    sio_engine_t *engine;
+    sio_status_t evolve_status;
+    sio_status_t mutate_status;
+    bool nested_snapshot_ok;
+} rule_reentry_ctx_t;
+
+static void rule_reentry_cb(
+    const sio_snapshot_view_t *view,
+    const sio_input_t *input,
+    sio_proposal_t *prop,
+    void *user_data) {
+    (void)view;
+    (void)input;
+    rule_reentry_ctx_t *ctx = (rule_reentry_ctx_t *)user_data;
+    sio_input_t nested;
+    SIO_ASSERT(sio_input_init(&nested, "go", NULL, NULL) == SIO_OK);
+    sio_evolution_result_t nested_res;
+    ctx->evolve_status = sio_engine_evolve(ctx->engine, &nested, &nested_res);
+    ctx->nested_snapshot_ok = nested_res.snapshot != NULL && !nested_res.committed;
+    sio_evolution_result_free(&nested_res);
+    sio_input_free(&nested);
+    sio_error_t err = {0};
+    ctx->mutate_status = sio_engine_set_rule_enabled(ctx->engine, "go", false, &err);
+    SIO_ASSERT(sio_proposal_set_int(prop, "x", 1) == SIO_OK);
+}
+
+/* 12b. Engine callbacks (not only OutputSink) get fail-fast re-entrancy semantics. */
+static void test_rule_callback_reentrancy(void) {
+    sio_error_t err = {0};
+    rule_reentry_ctx_t ctx = {.engine = NULL, .evolve_status = SIO_OK,
+                              .mutate_status = SIO_OK, .nested_snapshot_ok = false};
+    sio_kv_map_t init;
+    sio_kv_map_init(&init);
+    SIO_ASSERT(sio_kv_map_set_int(&init, "x", 0) == SIO_OK);
+    sio_world_config_t *cfg = sio_world_config_create();
+    const char *triggers[] = {"go"};
+    const char *writes[] = {"x"};
+    SIO_ASSERT(sio_world_config_add_input_rule(cfg, &(sio_input_rule_desc_t){
+        .id = "go", .trigger_inputs = triggers, .trigger_count = 1,
+        .writes = writes, .write_count = 1, .enabled = true,
+        .evaluate = rule_reentry_cb, .user_data = &ctx}, &err) == SIO_OK);
+    sio_engine_t *eng = sio_engine_create_from_state(&init, cfg, &err);
+    SIO_ASSERT(eng != NULL);
+    ctx.engine = eng;
+    sio_input_t go;
+    SIO_ASSERT(sio_input_init(&go, "go", NULL, NULL) == SIO_OK);
+    sio_evolution_result_t res;
+    SIO_ASSERT(sio_engine_evolve(eng, &go, &res) == SIO_OK);
+    SIO_ASSERT(res.committed);
+    SIO_ASSERT_EQ_INT(ctx.evolve_status, SIO_ERR_REENTRANT);
+    SIO_ASSERT_EQ_INT(ctx.mutate_status, SIO_ERR_REENTRANT);
+    SIO_ASSERT(ctx.nested_snapshot_ok);
+    SIO_ASSERT_EQ_INT(sio_snapshot_get_int(res.snapshot, "x", -1), 1);
+    sio_evolution_result_free(&res);
+    sio_input_free(&go);
+    sio_world_config_destroy(cfg);
+    sio_kv_map_free(&init);
+    sio_engine_destroy(eng);
 }
 
 /* 13. Strict JSON config & snapshot validation */
@@ -2049,16 +2119,73 @@ static void rv_evolve_and_append_inc(sio_engine_t *eng, sio_wal_t *wal) {
     sio_input_free(&in);
 }
 
+static uint32_t rv_crc32_ieee(const uint8_t *data, size_t len) {
+    uint32_t crc = 0xFFFFFFFFU;
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= (uint32_t)data[i];
+        for (int bit = 0; bit < 8; ++bit) {
+            const uint32_t mask = (uint32_t)(-(int32_t)(crc & 1U));
+            crc = (crc >> 1) ^ (0xEDB88320U & mask);
+        }
+    }
+    return ~crc;
+}
+
+/* Hand-built legacy v2 frame: payload-only CRC, to prove migration reads still work. */
+static void rv_write_legacy_v2_inc_wal(const char *path) {
+    sio_error_t err = {0};
+    sio_input_t in;
+    SIO_ASSERT(sio_input_init(&in, "inc", NULL, NULL) == SIO_OK);
+    char *json = sio_input_to_json_string(&in, false, &err);
+    SIO_ASSERT(json != NULL);
+    sio_input_free(&in);
+    const size_t len = strlen(json);
+    uint8_t hdr[32];
+    memset(hdr, 0, sizeof(hdr));
+    memcpy(hdr, "SIOW", 4);
+    hdr[4] = 2; /* legacy WAL v2 */
+    hdr[8] = (uint8_t)(len & 0xFFU);
+    hdr[9] = (uint8_t)((len >> 8) & 0xFFU);
+    hdr[10] = (uint8_t)((len >> 16) & 0xFFU);
+    hdr[11] = (uint8_t)((len >> 24) & 0xFFU);
+    const uint32_t crc = rv_crc32_ieee((const uint8_t *)json, len);
+    hdr[12] = (uint8_t)(crc & 0xFFU);
+    hdr[13] = (uint8_t)((crc >> 8) & 0xFFU);
+    hdr[14] = (uint8_t)((crc >> 16) & 0xFFU);
+    hdr[15] = (uint8_t)((crc >> 24) & 0xFFU);
+    hdr[16] = 1; /* seq = 1 */
+    hdr[24] = 0xEF; /* fixed non-zero legacy generation */
+    hdr[25] = 0xCD;
+    hdr[26] = 0xAB;
+    hdr[27] = 0x89;
+    hdr[28] = 0x67;
+    hdr[29] = 0x45;
+    hdr[30] = 0x23;
+    hdr[31] = 0x01;
+    FILE *f = fopen(path, "wb");
+    SIO_ASSERT(f != NULL);
+    SIO_ASSERT(fwrite(hdr, 1, sizeof(hdr), f) == sizeof(hdr));
+    SIO_ASSERT(fwrite(json, 1, len, f) == len);
+    fclose(f);
+    sio_free_string(json);
+}
+
 static void test_persistence_resume_and_rotation(void) {
-    char wal_path[160], ckpt_path[160], ckpt2_path[160], bad_wal[160];
+    char wal_path[160], ckpt_path[160], ckpt2_path[160], bad_wal[160], hdr_wal[160], hdr_ckpt[160], legacy_wal[160];
     test_temp_path(wal_path, sizeof(wal_path), "wal_resume");
     test_temp_path(ckpt_path, sizeof(ckpt_path), "ckpt_main");
     test_temp_path(ckpt2_path, sizeof(ckpt2_path), "ckpt_rot");
     test_temp_path(bad_wal, sizeof(bad_wal), "wal_reject");
+    test_temp_path(hdr_wal, sizeof(hdr_wal), "wal_header_crc");
+    test_temp_path(hdr_ckpt, sizeof(hdr_ckpt), "ckpt_header_crc");
+    test_temp_path(legacy_wal, sizeof(legacy_wal), "wal_legacy_v2");
     (void)unlink(wal_path);
     (void)unlink(ckpt_path);
     (void)unlink(ckpt2_path);
     (void)unlink(bad_wal);
+    (void)unlink(hdr_wal);
+    (void)unlink(hdr_ckpt);
+    (void)unlink(legacy_wal);
 
     sio_error_t err = {0};
     const sio_snapshot_t *base = rv_zero_x_snapshot();
@@ -2188,6 +2315,69 @@ static void test_persistence_resume_and_rotation(void) {
     SIO_ASSERT(eng == NULL);
     SIO_ASSERT_EQ_INT(replayed, 0);
 
+    /* v3 header CRC: corrupting wal_id of a checkpoint-covered single record
+       must not look like a "new generation" and replay a non-idempotent input. */
+    sio_engine_t *hdr_eng = sio_engine_create(base, cfg, &err);
+    SIO_ASSERT(hdr_eng != NULL);
+    sio_wal_t *hdr_wal_handle = NULL;
+    SIO_ASSERT(sio_wal_open(hdr_wal, true, &hdr_wal_handle, &err) == SIO_OK);
+    rv_evolve_and_append_inc(hdr_eng, hdr_wal_handle); /* x=1, seq=1 */
+    SIO_ASSERT(sio_persist_save_engine_checkpoint(hdr_ckpt, hdr_eng, hdr_wal_handle, &err) == SIO_OK);
+    sio_wal_close(hdr_wal_handle);
+    sio_engine_destroy(hdr_eng);
+    FILE *hdr_file = fopen(hdr_wal, "r+b");
+    SIO_ASSERT(hdr_file != NULL);
+    SIO_ASSERT(fseek(hdr_file, 24, SEEK_SET) == 0); /* header wal_id field */
+    const int wal_id_byte = fgetc(hdr_file);
+    SIO_ASSERT(wal_id_byte != EOF);
+    SIO_ASSERT(fseek(hdr_file, 24, SEEK_SET) == 0);
+    SIO_ASSERT(fputc(wal_id_byte ^ 0xFF, hdr_file) != EOF);
+    fclose(hdr_file);
+    eng = NULL;
+    replayed = 0;
+    tail_ignored = false;
+    err = (sio_error_t){0};
+    SIO_ASSERT(sio_persist_recover_engine(cfg, base, hdr_ckpt, hdr_wal, &eng, &replayed,
+                                          &tail_ignored, &err) == SIO_OK);
+    SIO_ASSERT_EQ_INT(replayed, 0);
+    SIO_ASSERT(tail_ignored);
+    snap = sio_engine_snapshot(eng);
+    SIO_ASSERT_EQ_INT(sio_snapshot_get_int(snap, "x", -1), 1);
+    SIO_ASSERT_EQ_INT(sio_snapshot_version(snap), 1);
+    sio_snapshot_release(snap);
+    sio_engine_destroy(eng);
+
+    /* Legacy v2 WAL remains readable and can be followed by new v3 appends. */
+    rv_write_legacy_v2_inc_wal(legacy_wal);
+    eng = NULL;
+    replayed = 0;
+    tail_ignored = false;
+    err = (sio_error_t){0};
+    SIO_ASSERT(sio_persist_recover_engine(cfg, base, NULL, legacy_wal, &eng, &replayed,
+                                          &tail_ignored, &err) == SIO_OK);
+    SIO_ASSERT_EQ_INT(replayed, 1);
+    snap = sio_engine_snapshot(eng);
+    SIO_ASSERT_EQ_INT(sio_snapshot_get_int(snap, "x", -1), 1);
+    sio_snapshot_release(snap);
+    sio_engine_destroy(eng);
+    sio_wal_t *legacy_handle = NULL;
+    SIO_ASSERT(sio_wal_open(legacy_wal, true, &legacy_handle, &err) == SIO_OK);
+    SIO_ASSERT_EQ_INT(sio_wal_last_seq(legacy_handle), 1);
+    rv_append_inc(legacy_handle); /* writes a v3 frame after the v2 generation */
+    sio_wal_close(legacy_handle);
+    eng = NULL;
+    replayed = 0;
+    tail_ignored = true;
+    err = (sio_error_t){0};
+    SIO_ASSERT(sio_persist_recover_engine(cfg, base, NULL, legacy_wal, &eng, &replayed,
+                                          &tail_ignored, &err) == SIO_OK);
+    SIO_ASSERT_EQ_INT(replayed, 2);
+    SIO_ASSERT(!tail_ignored);
+    snap = sio_engine_snapshot(eng);
+    SIO_ASSERT_EQ_INT(sio_snapshot_get_int(snap, "x", -1), 2);
+    sio_snapshot_release(snap);
+    sio_engine_destroy(eng);
+
     sio_world_config_destroy(bad_cfg);
     sio_world_config_destroy(cfg);
     sio_snapshot_release(base);
@@ -2195,6 +2385,79 @@ static void test_persistence_resume_and_rotation(void) {
     (void)unlink(ckpt_path);
     (void)unlink(ckpt2_path);
     (void)unlink(bad_wal);
+    (void)unlink(hdr_wal);
+    (void)unlink(hdr_ckpt);
+    (void)unlink(legacy_wal);
+}
+
+/* 26. Durable facade: serialized evolve/checkpoint/WAL rotation + config-bound reopen. */
+static void test_durable_world_facade(void) {
+    char wal_path[160], ckpt_path[160];
+    test_temp_path(wal_path, sizeof(wal_path), "wal_durable");
+    test_temp_path(ckpt_path, sizeof(ckpt_path), "ckpt_durable");
+    (void)unlink(wal_path);
+    (void)unlink(ckpt_path);
+    sio_error_t err = {0};
+    const sio_snapshot_t *base = rv_zero_x_snapshot();
+    sio_world_config_t *cfg = rv_counter_config(false);
+    sio_input_t inc;
+    SIO_ASSERT(sio_input_init(&inc, "inc", NULL, NULL) == SIO_OK);
+
+    sio_durable_world_t *world = NULL;
+    SIO_ASSERT(sio_durable_world_open(cfg, base, ckpt_path, wal_path, true, &world, &err) == SIO_OK);
+    SIO_ASSERT(world != NULL);
+    for (int i = 0; i < 2; ++i) {
+        sio_evolution_result_t res;
+        SIO_ASSERT(sio_durable_world_evolve(world, &inc, &res, &err) == SIO_OK);
+        SIO_ASSERT(res.committed);
+        sio_evolution_result_free(&res);
+    }
+    const sio_snapshot_t *snap = sio_durable_world_snapshot(world);
+    SIO_ASSERT_EQ_INT(sio_snapshot_get_int(snap, "x", -1), 2);
+    sio_snapshot_release(snap);
+    SIO_ASSERT(sio_durable_world_checkpoint_and_rotate(world, &err) == SIO_OK);
+    sio_evolution_result_t res;
+    SIO_ASSERT(sio_durable_world_evolve(world, &inc, &res, &err) == SIO_OK);
+    SIO_ASSERT(res.committed);
+    sio_evolution_result_free(&res);
+    snap = sio_durable_world_snapshot(world);
+    SIO_ASSERT_EQ_INT(sio_snapshot_get_int(snap, "x", -1), 3);
+    sio_snapshot_release(snap);
+    sio_durable_world_destroy(world);
+    world = NULL;
+
+    /* Reopen from checkpoint (x=2) + rotated WAL (one inc) -> x=3. */
+    SIO_ASSERT(sio_durable_world_open(cfg, base, ckpt_path, wal_path, true, &world, &err) == SIO_OK);
+    snap = sio_durable_world_snapshot(world);
+    SIO_ASSERT_EQ_INT(sio_snapshot_get_int(snap, "x", -1), 3);
+    SIO_ASSERT_EQ_INT(sio_snapshot_version(snap), 3);
+    sio_snapshot_release(snap);
+    SIO_ASSERT(sio_durable_world_evolve(world, &inc, &res, &err) == SIO_OK);
+    SIO_ASSERT(res.committed);
+    sio_evolution_result_free(&res);
+    SIO_ASSERT(sio_durable_world_checkpoint(world, &err) == SIO_OK);
+    sio_durable_world_destroy(world);
+    world = NULL;
+
+    SIO_ASSERT(sio_durable_world_open(cfg, base, ckpt_path, wal_path, true, &world, &err) == SIO_OK);
+    snap = sio_durable_world_snapshot(world);
+    SIO_ASSERT_EQ_INT(sio_snapshot_get_int(snap, "x", -1), 4);
+    sio_snapshot_release(snap);
+    sio_durable_world_destroy(world);
+    world = NULL;
+
+    /* The facade's checkpoint is still config-bound. */
+    sio_world_config_t *drift = rv_counter_config(true);
+    SIO_ASSERT_EQ_INT(sio_durable_world_open(drift, base, ckpt_path, wal_path, true, &world, &err),
+                      SIO_ERR_CONFIG_MISMATCH);
+    SIO_ASSERT(world == NULL);
+
+    sio_world_config_destroy(drift);
+    sio_input_free(&inc);
+    sio_world_config_destroy(cfg);
+    sio_snapshot_release(base);
+    (void)unlink(wal_path);
+    (void)unlink(ckpt_path);
 }
 
 /* 22. Declarative config strict validation and checked integer increments. */
@@ -2574,6 +2837,19 @@ static void test_static_world_hardening(void) {
     const rv_static_state_t *snap = (const rv_static_state_t *)sio_static_world_snapshot(&world, NULL);
     SIO_ASSERT(snap && snap->version == 1 && snap->a == 7);
 
+    /* Low-stack scratch API uses caller storage and keeps identical semantics. */
+    const size_t scratch_size = sio_static_world_scratch_size();
+    void *step_scratch = malloc(scratch_size);
+    SIO_ASSERT(step_scratch != NULL);
+    SIO_ASSERT_EQ_INT(
+        sio_static_world_evolve_with_scratch(&world, &in, &res, step_scratch, scratch_size - 1U),
+        SIO_ERR_INVALID_ARG);
+    SIO_ASSERT(sio_static_world_evolve_with_scratch(&world, &in, &res, step_scratch, scratch_size) == SIO_OK);
+    SIO_ASSERT(res.committed);
+    snap = (const rv_static_state_t *)sio_static_world_snapshot(&world, NULL);
+    SIO_ASSERT(snap && snap->version == 2 && snap->a == 7);
+    free(step_scratch);
+
     /* Clearing a sink from its own callback stops delivery of the second output. */
     const sio_static_input_rule_t emit_rules[] = {
         {.id = "emit", .trigger_inputs = {2U}, .trigger_count = 1, .enabled = true,
@@ -2688,6 +2964,7 @@ static void test_property_roundtrip(void) {
         sio_replay_tape_t tape;
         SIO_ASSERT(sio_replay_tape_init(&tape, initial) == SIO_OK);
         sio_snapshot_release(initial);
+        SIO_ASSERT(sio_replay_tape_bind_engine(&tape, live) == SIO_OK);
         bool all_committed = true;
         for (int step = 0; step < 30; ++step) {
             const uint64_t choice = rv_next_u64(&state) % 4;
@@ -2819,6 +3096,8 @@ typedef struct {
 } rv_churn_ctx_t;
 
 static atomic_size_t g_rv_churn_callbacks;
+static atomic_uint_fast64_t g_rv_last_dispatch_version;
+static atomic_bool g_rv_dispatch_order_ok;
 
 static void rv_churn_sink(const sio_output_t *out, void *user_data) {
     (void)out;
@@ -2827,6 +3106,16 @@ static void rv_churn_sink(const sio_output_t *out, void *user_data) {
     atomic_fetch_add_explicit(&g_rv_churn_callbacks, 1, memory_order_relaxed);
     for (volatile int spin = 0; spin < 50; ++spin) {
     }
+}
+
+static void rv_order_sink(const sio_output_t *out, void *user_data) {
+    (void)user_data;
+    const uint64_t version = out->snapshot_version;
+    const uint64_t prev = atomic_load_explicit(&g_rv_last_dispatch_version, memory_order_relaxed);
+    if (version <= prev) {
+        atomic_store_explicit(&g_rv_dispatch_order_ok, false, memory_order_relaxed);
+    }
+    atomic_store_explicit(&g_rv_last_dispatch_version, version, memory_order_relaxed);
 }
 
 typedef struct {
@@ -2886,6 +3175,36 @@ static void *rv_reconfig_thread(void *arg) {
     return NULL;
 }
 
+typedef struct {
+    sio_engine_t *engine;
+    const char *prefix;
+    int count;
+    atomic_int *start;
+    atomic_int failures;
+} rv_add_rules_arg_t;
+
+static void *rv_add_rules_thread(void *arg) {
+    rv_add_rules_arg_t *w = (rv_add_rules_arg_t *)arg;
+    while (!atomic_load_explicit(w->start, memory_order_acquire)) {
+        rv_thread_yield();
+    }
+    const char *triggers[] = {"aux"};
+    const char *writes[] = {"x"};
+    for (int i = 0; i < w->count; ++i) {
+        char id[64];
+        snprintf(id, sizeof(id), "%s_%d", w->prefix, i);
+        sio_error_t err = {0};
+        sio_status_t st = sio_engine_add_input_rule(w->engine, &(sio_input_rule_desc_t){
+            .id = id, .trigger_inputs = triggers, .trigger_count = 1,
+            .writes = writes, .write_count = 1, .enabled = true,
+            .evaluate = rv_tick_rule}, &err);
+        if (st != SIO_OK) {
+            atomic_fetch_add_explicit(&w->failures, 1, memory_order_relaxed);
+        }
+    }
+    return NULL;
+}
+
 static void test_concurrent_sink_lifecycle(void) {
     sio_error_t err = {0};
     sio_input_t tick;
@@ -2932,8 +3251,50 @@ static void test_concurrent_sink_lifecycle(void) {
     sio_snapshot_release(snap);
     sio_engine_destroy(eng);
 
+    /* A blocked slow sink must not hold evolve_mutex: a no-output evolution
+       from another thread commits and returns while the sink is still running. */
+    eng = rv_make_tick_engine();
+    rv_wait_remove_ctx_t slow_ctx;
+    memset(&slow_ctx, 0, sizeof(slow_ctx));
+    slow_ctx.engine = eng;
+    atomic_init(&slow_ctx.entered, 0);
+    atomic_init(&slow_ctx.release, 0);
+    atomic_init(&slow_ctx.remove_started, 0);
+    atomic_init(&slow_ctx.remove_done, 0);
+    slow_ctx.sink_id = sio_engine_add_output_sink(eng, rv_blocking_sink, &slow_ctx);
+    SIO_ASSERT(slow_ctx.sink_id != 0);
+    rv_evolve_once_arg_t slow_arg;
+    slow_arg.engine = eng;
+    slow_arg.input = tick;
+    atomic_init(&slow_arg.finished, 0);
+    pthread_t slow_thread;
+    SIO_ASSERT(pthread_create(&slow_thread, NULL, rv_evolve_once_thread, &slow_arg) == 0);
+    while (!atomic_load_explicit(&slow_ctx.entered, memory_order_acquire)) {
+        rv_thread_yield();
+    }
+    sio_input_t noop;
+    SIO_ASSERT(sio_input_init(&noop, "noop", NULL, NULL) == SIO_OK);
+    sio_evolution_result_t no_out;
+    SIO_ASSERT(sio_engine_evolve(eng, &noop, &no_out) == SIO_OK);
+    SIO_ASSERT(no_out.committed);
+    SIO_ASSERT_EQ_INT(no_out.output_count, 0);
+    SIO_ASSERT_EQ_INT(sio_snapshot_get_int(no_out.snapshot, "x", -1), 1);
+    SIO_ASSERT_EQ_INT(sio_snapshot_version(no_out.snapshot), 2);
+    sio_evolution_result_free(&no_out);
+    sio_input_free(&noop);
+    atomic_store_explicit(&slow_ctx.release, 1, memory_order_release);
+    SIO_ASSERT(pthread_join(slow_thread, NULL) == 0);
+    snap = sio_engine_snapshot(eng);
+    SIO_ASSERT_EQ_INT(sio_snapshot_version(snap), 2);
+    SIO_ASSERT_EQ_INT(sio_snapshot_get_int(snap, "x", -1), 1);
+    sio_snapshot_release(snap);
+    sio_engine_destroy(eng);
+
     /* Churn add/remove/free concurrently with many evolving writers. */
     eng = rv_make_tick_engine();
+    atomic_init(&g_rv_dispatch_order_ok, true);
+    atomic_init(&g_rv_last_dispatch_version, 0);
+    SIO_ASSERT(sio_engine_add_output_sink(eng, rv_order_sink, NULL) != 0);
     atomic_int start;
     atomic_init(&start, 0);
     atomic_init(&g_rv_churn_callbacks, 0);
@@ -2955,6 +3316,8 @@ static void test_concurrent_sink_lifecycle(void) {
     snap = sio_engine_snapshot(eng);
     SIO_ASSERT_EQ_INT(sio_snapshot_get_int(snap, "x", -1), 1000);
     SIO_ASSERT_EQ_INT(sio_snapshot_version(snap), 1000);
+    SIO_ASSERT(atomic_load_explicit(&g_rv_dispatch_order_ok, memory_order_relaxed));
+    SIO_ASSERT_EQ_INT(atomic_load_explicit(&g_rv_last_dispatch_version, memory_order_relaxed), 1000);
     sio_snapshot_release(snap);
     sio_engine_destroy(eng);
 
@@ -2995,6 +3358,36 @@ static void test_concurrent_sink_lifecycle(void) {
     sio_world_config_destroy(c1);
     sio_world_config_destroy(c2);
     sio_engine_destroy(eng);
+
+    /* Concurrent rule additions and evolution: optimistic config edits retry
+       on generation drift without blocking the evolve hot path on compile. */
+    eng = rv_make_tick_engine();
+    atomic_int add_start;
+    atomic_init(&add_start, 0);
+    rv_add_rules_arg_t add_args[2] = {
+        {.engine = eng, .prefix = "aux_a", .count = 20, .start = &add_start},
+        {.engine = eng, .prefix = "aux_b", .count = 20, .start = &add_start},
+    };
+    atomic_init(&add_args[0].failures, 0);
+    atomic_init(&add_args[1].failures, 0);
+    rv_churn_worker_arg_t add_ev_arg = {.engine = eng, .input = &tick, .start = &add_start};
+    pthread_t add_threads[2], add_ev_thread;
+    for (int i = 0; i < 2; ++i) {
+        SIO_ASSERT(pthread_create(&add_threads[i], NULL, rv_add_rules_thread, &add_args[i]) == 0);
+    }
+    SIO_ASSERT(pthread_create(&add_ev_thread, NULL, rv_churn_evolve_thread, &add_ev_arg) == 0);
+    atomic_store_explicit(&add_start, 1, memory_order_release);
+    for (int i = 0; i < 2; ++i) {
+        SIO_ASSERT(pthread_join(add_threads[i], NULL) == 0);
+        SIO_ASSERT_EQ_INT(atomic_load_explicit(&add_args[i].failures, memory_order_relaxed), 0);
+    }
+    SIO_ASSERT(pthread_join(add_ev_thread, NULL) == 0);
+    SIO_ASSERT_EQ_INT(sio_engine_input_rule_count(eng), 41);
+    snap = sio_engine_snapshot(eng);
+    SIO_ASSERT_EQ_INT(sio_snapshot_version(snap), 250);
+    SIO_ASSERT_EQ_INT(sio_snapshot_get_int(snap, "x", -1), 250);
+    sio_snapshot_release(snap);
+    sio_engine_destroy(eng);
     sio_input_free(&tick);
 }
 
@@ -3020,6 +3413,7 @@ int main(int argc, char **argv) {
         {"output_generation", test_output_generation},
         {"failure_feedback", test_failure_feedback},
         {"sink_reentrancy_guard", test_sink_reentrancy_guard},
+        {"rule_callback_reentrancy", test_rule_callback_reentrancy},
         {"strict_config_validation", test_strict_config_validation},
         {"concurrent_evolution", test_concurrent_evolution},
         {"static_world_zero_malloc", test_static_world_zero_malloc},
@@ -3029,6 +3423,7 @@ int main(int argc, char **argv) {
         {"map_alias_safety", test_map_alias_safety},
         {"same_rule_overwrite_conflict", test_same_rule_overwrite_conflict},
         {"persistence_resume_and_rotation", test_persistence_resume_and_rotation},
+        {"durable_world_facade", test_durable_world_facade},
         {"config_validation_hardening", test_config_validation_hardening},
         {"static_world_hardening", test_static_world_hardening},
         {"property_roundtrip", test_property_roundtrip},

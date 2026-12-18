@@ -159,6 +159,14 @@ sio_status_t sio_engine_replay_tape(
     const sio_engine_t *engine,
     const sio_replay_tape_t *tape,
     sio_replay_result_t *out_result);
+/*
+ * Bind a tape to the engine's current config digest (stored inside the tape
+ * and serialized as optional JSON field "config_digest"). A bound tape passed
+ * to sio_engine_replay_tape() is rejected with SIO_ERR_CONFIG_MISMATCH if the
+ * engine's compiled world digest differs. Unbound legacy tapes keep the old
+ * behavior; prefer binding before storing or shipping a tape.
+ */
+sio_status_t sio_replay_tape_bind_engine(sio_replay_tape_t *tape, const sio_engine_t *engine);
 
 void sio_replay_result_free(sio_replay_result_t *res);
 

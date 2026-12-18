@@ -110,6 +110,41 @@ sio_status_t sio_persist_recover_engine(
     bool *out_truncated_tail_ignored,
     sio_error_t *err);
 
+/*
+ * Single-writer durable facade. Owns one recovered engine and one opened WAL
+ * and serializes evolve, checkpoint and WAL rotation with an internal mutex,
+ * so snapshot/config-digest/watermark capture cannot race with facade users.
+ * Paths are copied. open() performs sio_persist_recover_engine() followed by
+ * sio_wal_open(fsync_on_append).
+ *
+ * evolve() runs engine evolution first and, only if it commits, appends the
+ * same input to the WAL. A transient/failed evolve is not logged. If the WAL
+ * append fails after a commit, the facade becomes failed: the in-memory
+ * engine may be ahead of durable state and the caller must destroy and reopen
+ * from checkpoint+WAL. Do not access the borrowed engine concurrently with
+ * facade mutation; external direct engine handles are not serialized here.
+ */
+typedef struct sio_durable_world sio_durable_world_t;
+
+sio_status_t sio_durable_world_open(
+    const sio_world_config_t *config,
+    const sio_snapshot_t *default_initial_or_null,
+    const char *checkpoint_path,
+    const char *wal_path,
+    bool fsync_on_append,
+    sio_durable_world_t **out_world,
+    sio_error_t *err);
+void sio_durable_world_destroy(sio_durable_world_t *world);
+sio_status_t sio_durable_world_evolve(
+    sio_durable_world_t *world,
+    const sio_input_t *input,
+    sio_evolution_result_t *out_result,
+    sio_error_t *err);
+sio_status_t sio_durable_world_checkpoint(sio_durable_world_t *world, sio_error_t *err);
+sio_status_t sio_durable_world_checkpoint_and_rotate(sio_durable_world_t *world, sio_error_t *err);
+/* Retains a snapshot reference (caller releases); safe for read-only status/logging. */
+const sio_snapshot_t *sio_durable_world_snapshot(const sio_durable_world_t *world);
+
 #ifdef __cplusplus
 }
 #endif

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(sio VERSION 0.4.0 LANGUAGES C)
+project(sio VERSION 0.5.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -149,6 +149,7 @@ if(BUILD_TESTING AND SIO_BUILD_TESTS)
         output_generation
         failure_feedback
         sink_reentrancy_guard
+        rule_callback_reentrancy
         strict_config_validation
         concurrent_evolution
         static_world_zero_malloc
@@ -158,6 +159,7 @@ if(BUILD_TESTING AND SIO_BUILD_TESTS)
         map_alias_safety
         same_rule_overwrite_conflict
         persistence_resume_and_rotation
+        durable_world_facade
         config_validation_hardening
         static_world_hardening
         property_roundtrip

@@ -51,6 +51,15 @@ typedef struct {
     size_t size;
 } static_ledger_entry_t;
 
+/* Reusable scratch for one static evolution step. Keeping this caller-owned
+   (or on the caller's stack for the convenience API) lets embedded callers
+   move ~17 KB of fixed staging arrays off small thread stacks. */
+typedef struct {
+    static_ledger_entry_t ledger[SIO_STATIC_MAX_PROPOSED_WRITES];
+    sio_static_output_t staged_outputs[SIO_STATIC_MAX_OUTPUTS];
+    sio_static_proposal_t prop;
+} static_step_workspace_t;
+
 static size_t expected_kind_size(sio_static_field_kind_t kind, size_t declared_size) {
     switch (kind) {
         case SIO_STATIC_FLD_BOOL: return sizeof(bool);
@@ -116,7 +125,7 @@ static bool field_bytes_equal(
 static bool find_static_cycle(
     size_t u,
     size_t n,
-    const bool *adj,
+    const uint64_t *adj,
     int color[SIO_STATIC_MAX_DEP_RULES],
     size_t stack[SIO_STATIC_MAX_DEP_RULES],
     size_t *stack_len,
@@ -126,7 +135,7 @@ static bool find_static_cycle(
     color[u] = 1;
     stack[(*stack_len)++] = u;
     for (size_t v = 0; v < n; ++v) {
-        if (!adj[u * SIO_STATIC_MAX_DEP_RULES + v]) {
+        if (((adj[u] >> v) & 1ULL) == 0ULL) {
             continue;
         }
         if (color[v] == 1) {
@@ -326,7 +335,7 @@ sio_status_t sio_static_world_init(
     }
 
     /* Kahn's topological sort over bitmask edges with deterministic ID tie-breaking (zero malloc). */
-    bool adj[SIO_STATIC_MAX_DEP_RULES][SIO_STATIC_MAX_DEP_RULES];
+    uint64_t adj[SIO_STATIC_MAX_DEP_RULES];
     size_t in_deg[SIO_STATIC_MAX_DEP_RULES];
     bool done[SIO_STATIC_MAX_DEP_RULES];
     memset(adj, 0, sizeof(adj));
@@ -336,7 +345,7 @@ sio_status_t sio_static_world_init(
     for (size_t i = 0; i < dep_rule_count; ++i) {
         for (size_t j = 0; j < dep_rule_count; ++j) {
             if ((dep_rules[i].writes_mask & dep_rules[j].depends_mask) != 0ULL) {
-                adj[i][j] = true;
+                adj[i] |= (1ULL << j);
                 in_deg[j]++;
             }
         }
@@ -361,7 +370,7 @@ sio_status_t sio_static_world_init(
                     if (find_static_cycle(
                             i,
                             dep_rule_count,
-                            &adj[0][0],
+                            adj,
                             color,
                             stack,
                             &stack_len,
@@ -378,7 +387,7 @@ sio_status_t sio_static_world_init(
         done[best] = true;
         world->dep_rules_dag[world->dep_rule_count++] = dep_rules[best];
         for (size_t v = 0; v < dep_rule_count; ++v) {
-            if (adj[best][v]) {
+            if (((adj[best] >> v) & 1ULL) != 0ULL) {
                 in_deg[v]--;
             }
         }
@@ -430,7 +439,8 @@ static sio_status_t run_static_step(
     uint64_t current_version,
     uint8_t *work_buf,
     const sio_static_input_t *input,
-    sio_static_result_t *res) {
+    sio_static_result_t *res,
+    static_step_workspace_t *ws) {
     memset(res, 0, sizeof(*res));
     res->version = current_version;
     res->snapshot = current_buf;
@@ -447,12 +457,12 @@ static sio_status_t run_static_step(
     const uint64_t candidate_version = current_version + 1ULL;
     memcpy(work_buf, current_buf, world->schema.state_size);
 
-    static_ledger_entry_t ledger[SIO_STATIC_MAX_PROPOSED_WRITES];
+    static_ledger_entry_t *const ledger = ws->ledger;
     size_t ledger_count = 0;
     uint64_t dirty_mask = 0ULL;
     uint64_t conflicted_mask = 0ULL;
 
-    sio_static_output_t staged_outputs[SIO_STATIC_MAX_OUTPUTS];
+    sio_static_output_t *const staged_outputs = ws->staged_outputs;
     size_t staged_output_count = 0;
 
     #define STATIC_ABORT(code_val, ...)                             \
@@ -550,10 +560,10 @@ static sio_status_t run_static_step(
         if (!matched) {
             continue;
         }
-        sio_static_proposal_t prop;
-        memset(&prop, 0, sizeof(prop));
-        r->evaluate(&base_view, input, &prop, r->user_data);
-        STATIC_PROCESS(r->id, prop, false, r->writes_mask);
+        sio_static_proposal_t *const prop = &ws->prop;
+        memset(prop, 0, sizeof(*prop));
+        r->evaluate(&base_view, input, prop, r->user_data);
+        STATIC_PROCESS(r->id, (*prop), false, r->writes_mask);
     }
 
     /* Step 4: Dependent rules in topological DAG order */
@@ -566,10 +576,10 @@ static sio_status_t run_static_step(
             continue;
         }
         const sio_static_view_t work_view = {work_buf, current_buf, current_version, dirty_mask};
-        sio_static_proposal_t prop;
-        memset(&prop, 0, sizeof(prop));
-        d->evaluate(&work_view, &prop, d->user_data);
-        STATIC_PROCESS(d->id, prop, true, d->writes_mask);
+        sio_static_proposal_t *const prop = &ws->prop;
+        memset(prop, 0, sizeof(*prop));
+        d->evaluate(&work_view, prop, d->user_data);
+        STATIC_PROCESS(d->id, (*prop), true, d->writes_mask);
     }
 
     /* Step 5: Invariants */
@@ -603,10 +613,11 @@ static sio_status_t run_static_step(
     #undef STATIC_ABORT
 }
 
-sio_status_t sio_static_world_evolve(
+static sio_status_t static_world_evolve_internal(
     sio_static_world_t *world,
     const sio_static_input_t *input,
-    sio_static_result_t *out_result) {
+    sio_static_result_t *out_result,
+    static_step_workspace_t *ws) {
     if (!world || !world->initialized || !out_result) {
         return SIO_ERR_INVALID_ARG;
     }
@@ -632,7 +643,7 @@ sio_status_t sio_static_world_evolve(
     world->evolving = true;
 
     const sio_status_t st =
-        run_static_step(world, world->buffers[cur_idx], world->version, world->scratch_work, input, out_result);
+        run_static_step(world, world->buffers[cur_idx], world->version, world->scratch_work, input, out_result, ws);
     if (st != SIO_OK || !out_result->committed) {
         world->evolving = false;
         return st;
@@ -666,6 +677,31 @@ sio_status_t sio_static_world_evolve(
     world->in_sink_dispatch = false;
     world->evolving = false;
     return SIO_OK;
+}
+
+size_t sio_static_world_scratch_size(void) {
+    return sizeof(static_step_workspace_t);
+}
+
+sio_status_t sio_static_world_evolve(
+    sio_static_world_t *world,
+    const sio_static_input_t *input,
+    sio_static_result_t *out_result) {
+    static_step_workspace_t ws;
+    return static_world_evolve_internal(world, input, out_result, &ws);
+}
+
+sio_status_t sio_static_world_evolve_with_scratch(
+    sio_static_world_t *world,
+    const sio_static_input_t *input,
+    sio_static_result_t *out_result,
+    void *scratch,
+    size_t scratch_size) {
+    if (!scratch || scratch_size < sizeof(static_step_workspace_t) ||
+        ((uintptr_t)scratch % _Alignof(static_step_workspace_t)) != 0U) {
+        return SIO_ERR_INVALID_ARG;
+    }
+    return static_world_evolve_internal(world, input, out_result, (static_step_workspace_t *)scratch);
 }
 
 sio_status_t sio_static_world_replay(
@@ -711,10 +747,11 @@ sio_status_t sio_static_world_replay(
 
     size_t out_total = 0;
     bool all_ok = true;
+    static_step_workspace_t ws;
 
     for (size_t i = 0; i < input_count; ++i) {
         sio_static_result_t step;
-        (void)run_static_step(world, bufs[active], ver, (uint8_t *)replay_work, &inputs[i], &step);
+        (void)run_static_step(world, bufs[active], ver, (uint8_t *)replay_work, &inputs[i], &step, &ws);
         if (step.committed) {
             const uint8_t next = (uint8_t)(active ^ 1U);
             memcpy(bufs[next], replay_work, world->schema.state_size);

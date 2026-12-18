@@ -5,6 +5,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,12 +13,17 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 #define SIO_CHECKPOINT_MAGIC "SIOC"
 #define SIO_WAL_MAGIC "SIOW"
 #define SIO_CHECKPOINT_HDR_SIZE 16U
 #define SIO_CHECKPOINT_FMT_VERSION 1U
 #define SIO_WAL_HDR_SIZE 32U
-#define SIO_WAL_FMT_VERSION 2U
+#define SIO_WAL_FMT_VERSION 3U
+#define SIO_WAL_FMT_VERSION_LEGACY 2U
 #define SIO_MAX_RECORD_BYTES (4U * 1024U * 1024U)
 
 struct sio_wal {
@@ -30,8 +36,7 @@ struct sio_wal {
     bool poisoned;
 };
 
-static uint32_t crc32_ieee(const uint8_t *data, size_t len) {
-    uint32_t crc = 0xFFFFFFFFU;
+static uint32_t crc32_update(uint32_t crc, const uint8_t *data, size_t len) {
     for (size_t i = 0; i < len; ++i) {
         crc ^= (uint32_t)data[i];
         for (int bit = 0; bit < 8; ++bit) {
@@ -39,7 +44,11 @@ static uint32_t crc32_ieee(const uint8_t *data, size_t len) {
             crc = (crc >> 1) ^ (0xEDB88320U & mask);
         }
     }
-    return ~crc;
+    return crc;
+}
+
+static uint32_t crc32_ieee(const uint8_t *data, size_t len) {
+    return ~crc32_update(0xFFFFFFFFU, data, len);
 }
 
 static void encode_u32_le(uint8_t out[4], uint32_t v) {
@@ -51,6 +60,22 @@ static void encode_u32_le(uint8_t out[4], uint32_t v) {
 
 static uint32_t decode_u32_le(const uint8_t in[4]) {
     return (uint32_t)in[0] | ((uint32_t)in[1] << 8) | ((uint32_t)in[2] << 16) | ((uint32_t)in[3] << 24);
+}
+
+/* v3 protects the complete frame header (sequence, generation, length) as
+   well as the payload. The CRC field itself is zeroed while computing. v2
+   frames remain readable for migration but only their payload is covered. */
+static uint32_t wal_frame_crc(const uint8_t hdr[SIO_WAL_HDR_SIZE], const uint8_t *payload, size_t len) {
+    const uint32_t ver = decode_u32_le(hdr + 4);
+    if (ver == SIO_WAL_FMT_VERSION_LEGACY) {
+        return crc32_ieee(payload, len);
+    }
+    uint8_t header_copy[SIO_WAL_HDR_SIZE];
+    memcpy(header_copy, hdr, SIO_WAL_HDR_SIZE);
+    encode_u32_le(header_copy + 12, 0U);
+    uint32_t crc = crc32_update(0xFFFFFFFFU, header_copy, SIO_WAL_HDR_SIZE);
+    crc = crc32_update(crc, payload, len);
+    return ~crc;
 }
 
 static void encode_u64_le(uint8_t out[8], uint64_t v) {
@@ -280,9 +305,19 @@ static sio_status_t save_checkpoint_internal(
         sio_error_set(err, SIO_ERR_IO, "close() checkpoint failed: %s", strerror(errno));
         st = SIO_ERR_IO;
     }
-    if (st == SIO_OK && rename(tmp_path, checkpoint_path) != 0) {
-        sio_error_set(err, SIO_ERR_IO, "rename() checkpoint failed: %s", strerror(errno));
-        st = SIO_ERR_IO;
+    if (st == SIO_OK) {
+#ifdef _WIN32
+        if (!MoveFileExA(tmp_path, checkpoint_path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            sio_error_set(err, SIO_ERR_IO, "MoveFileExA() checkpoint replace failed: error %lu",
+                          (unsigned long)GetLastError());
+            st = SIO_ERR_IO;
+        }
+#else
+        if (rename(tmp_path, checkpoint_path) != 0) {
+            sio_error_set(err, SIO_ERR_IO, "rename() checkpoint failed: %s", strerror(errno));
+            st = SIO_ERR_IO;
+        }
+#endif
     }
     if (st != SIO_OK) {
         (void)unlink(tmp_path);
@@ -565,7 +600,9 @@ static sio_status_t scan_wal_fd(
             truncated = true;
             break;
         }
-        if (memcmp(hdr, SIO_WAL_MAGIC, 4) != 0 || decode_u32_le(hdr + 4) != SIO_WAL_FMT_VERSION) {
+        const uint32_t hdr_version = decode_u32_le(hdr + 4);
+        if (memcmp(hdr, SIO_WAL_MAGIC, 4) != 0 ||
+            (hdr_version != SIO_WAL_FMT_VERSION && hdr_version != SIO_WAL_FMT_VERSION_LEGACY)) {
             sio_error_set(err, SIO_ERR_JSON_PARSE, "Corrupted WAL record header at offset %lld",
                           (long long)offset);
             return SIO_ERR_JSON_PARSE;
@@ -597,7 +634,7 @@ static sio_status_t scan_wal_fd(
             break;
         }
         payload[len] = '\0';
-        if (crc32_ieee((const uint8_t *)payload, len) != expected_crc) {
+        if (wal_frame_crc(hdr, (const uint8_t *)payload, len) != expected_crc) {
             free(payload);
             if (offset + (off_t)sizeof(hdr) + (off_t)len == file_size) {
                 /* A torn final record is recoverable; a complete damaged
@@ -748,10 +785,11 @@ sio_status_t sio_wal_append(sio_wal_t *wal, const sio_input_t *input, sio_error_
     memcpy(frame, SIO_WAL_MAGIC, 4);
     encode_u32_le(frame + 4, SIO_WAL_FMT_VERSION);
     encode_u32_le(frame + 8, (uint32_t)len);
-    encode_u32_le(frame + 12, crc32_ieee((const uint8_t *)json, len));
+    encode_u32_le(frame + 12, 0U);
     encode_u64_le(frame + 16, seq);
     encode_u64_le(frame + 24, wal->wal_id);
     memcpy(frame + SIO_WAL_HDR_SIZE, json, len);
+    encode_u32_le(frame + 12, wal_frame_crc(frame, (const uint8_t *)json, len));
     sio_free_string(json);
 
     const off_t start = lseek(wal->fd, 0, SEEK_END);
@@ -839,8 +877,9 @@ static sio_status_t read_wal_frame(
     if (st != SIO_OK) {
         return st;
     }
+    const uint32_t hdr_version = decode_u32_le(hdr + 4);
     if (got != sizeof(hdr) || memcmp(hdr, SIO_WAL_MAGIC, 4) != 0 ||
-        decode_u32_le(hdr + 4) != SIO_WAL_FMT_VERSION) {
+        (hdr_version != SIO_WAL_FMT_VERSION && hdr_version != SIO_WAL_FMT_VERSION_LEGACY)) {
         sio_error_set(err, SIO_ERR_JSON_PARSE, "Corrupted WAL record header at offset %lld",
                       (long long)offset);
         return SIO_ERR_JSON_PARSE;
@@ -866,7 +905,7 @@ static sio_status_t read_wal_frame(
         return st == SIO_OK ? SIO_ERR_JSON_PARSE : st;
     }
     payload[len] = '\0';
-    if (crc32_ieee((const uint8_t *)payload, len) != expected_crc) {
+    if (wal_frame_crc(hdr, (const uint8_t *)payload, len) != expected_crc) {
         free(payload);
         sio_error_set(err, SIO_ERR_JSON_PARSE, "WAL CRC32 mismatch at offset %lld", (long long)offset);
         return SIO_ERR_JSON_PARSE;
@@ -1039,4 +1078,160 @@ sio_status_t sio_persist_recover_engine(
     if (out_truncated_tail_ignored) *out_truncated_tail_ignored = truncated;
     *out_engine = eng;
     return SIO_OK;
+}
+
+/* Single-writer durable facade. */
+struct sio_durable_world {
+    pthread_mutex_t mutex;
+    sio_engine_t *engine;
+    sio_wal_t *wal;
+    char *checkpoint_path;
+    char *wal_path;
+    bool failed;
+};
+
+sio_status_t sio_durable_world_open(
+    const sio_world_config_t *config,
+    const sio_snapshot_t *default_initial_or_null,
+    const char *checkpoint_path,
+    const char *wal_path,
+    bool fsync_on_append,
+    sio_durable_world_t **out_world,
+    sio_error_t *err) {
+    if (!config || !checkpoint_path || !wal_path || !out_world) {
+        sio_error_set(err, SIO_ERR_INVALID_ARG, "Invalid argument opening durable world");
+        return SIO_ERR_INVALID_ARG;
+    }
+    *out_world = NULL;
+    sio_durable_world_t *world = (sio_durable_world_t *)calloc(1, sizeof(*world));
+    if (!world) {
+        sio_error_set(err, SIO_ERR_OOM, "Out of memory creating durable world");
+        return SIO_ERR_OOM;
+    }
+    if (pthread_mutex_init(&world->mutex, NULL) != 0) {
+        free(world);
+        sio_error_set(err, SIO_ERR_IO, "Failed to initialize durable world mutex");
+        return SIO_ERR_IO;
+    }
+    world->checkpoint_path = sio_strdup(checkpoint_path);
+    world->wal_path = sio_strdup(wal_path);
+    if (!world->checkpoint_path || !world->wal_path) {
+        sio_durable_world_destroy(world);
+        sio_error_set(err, SIO_ERR_OOM, "Out of memory copying durable world paths");
+        return SIO_ERR_OOM;
+    }
+
+    sio_engine_t *engine = NULL;
+    size_t replayed = 0;
+    bool truncated = false;
+    sio_status_t st = sio_persist_recover_engine(
+        config, default_initial_or_null, checkpoint_path, wal_path, &engine, &replayed, &truncated, err);
+    if (st != SIO_OK) {
+        sio_durable_world_destroy(world);
+        return st;
+    }
+    sio_wal_t *wal = NULL;
+    st = sio_wal_open(wal_path, fsync_on_append, &wal, err);
+    if (st != SIO_OK) {
+        sio_engine_destroy(engine);
+        sio_durable_world_destroy(world);
+        return st;
+    }
+    world->engine = engine;
+    world->wal = wal;
+    *out_world = world;
+    return SIO_OK;
+}
+
+void sio_durable_world_destroy(sio_durable_world_t *world) {
+    if (!world) {
+        return;
+    }
+    if (world->wal) {
+        sio_wal_close(world->wal);
+    }
+    if (world->engine) {
+        sio_engine_destroy(world->engine);
+    }
+    free(world->checkpoint_path);
+    free(world->wal_path);
+    pthread_mutex_destroy(&world->mutex);
+    free(world);
+}
+
+sio_status_t sio_durable_world_evolve(
+    sio_durable_world_t *world,
+    const sio_input_t *input,
+    sio_evolution_result_t *out_result,
+    sio_error_t *err) {
+    if (!world || !input || !out_result) {
+        sio_error_set(err, SIO_ERR_INVALID_ARG, "Invalid argument evolving durable world");
+        return SIO_ERR_INVALID_ARG;
+    }
+    pthread_mutex_lock(&world->mutex);
+    if (world->failed) {
+        pthread_mutex_unlock(&world->mutex);
+        sio_error_set(err, SIO_ERR_IO,
+                      "Durable world is failed after an unlogged commit; destroy and reopen from checkpoint/WAL");
+        return SIO_ERR_IO;
+    }
+    sio_status_t st = sio_engine_evolve(world->engine, input, out_result);
+    if (st != SIO_OK || !out_result->committed) {
+        pthread_mutex_unlock(&world->mutex);
+        return st;
+    }
+    st = sio_wal_append(world->wal, input, err);
+    if (st != SIO_OK) {
+        world->failed = true;
+    }
+    pthread_mutex_unlock(&world->mutex);
+    return st;
+}
+
+sio_status_t sio_durable_world_checkpoint(sio_durable_world_t *world, sio_error_t *err) {
+    if (!world) {
+        sio_error_set(err, SIO_ERR_INVALID_ARG, "Invalid durable world");
+        return SIO_ERR_INVALID_ARG;
+    }
+    pthread_mutex_lock(&world->mutex);
+    if (world->failed) {
+        pthread_mutex_unlock(&world->mutex);
+        sio_error_set(err, SIO_ERR_IO, "Durable world is failed; cannot checkpoint");
+        return SIO_ERR_IO;
+    }
+    sio_status_t st = sio_persist_save_engine_checkpoint(
+        world->checkpoint_path, world->engine, world->wal, err);
+    pthread_mutex_unlock(&world->mutex);
+    return st;
+}
+
+sio_status_t sio_durable_world_checkpoint_and_rotate(sio_durable_world_t *world, sio_error_t *err) {
+    if (!world) {
+        sio_error_set(err, SIO_ERR_INVALID_ARG, "Invalid durable world");
+        return SIO_ERR_INVALID_ARG;
+    }
+    pthread_mutex_lock(&world->mutex);
+    if (world->failed) {
+        pthread_mutex_unlock(&world->mutex);
+        sio_error_set(err, SIO_ERR_IO, "Durable world is failed; cannot checkpoint");
+        return SIO_ERR_IO;
+    }
+    sio_status_t st = sio_persist_save_engine_checkpoint(
+        world->checkpoint_path, world->engine, world->wal, err);
+    if (st == SIO_OK) {
+        st = sio_wal_truncate(world->wal, err);
+    }
+    pthread_mutex_unlock(&world->mutex);
+    return st;
+}
+
+const sio_snapshot_t *sio_durable_world_snapshot(const sio_durable_world_t *world) {
+    if (!world) {
+        return NULL;
+    }
+    sio_durable_world_t *w = (sio_durable_world_t *)world;
+    pthread_mutex_lock(&w->mutex);
+    const sio_snapshot_t *snap = sio_engine_snapshot(w->engine);
+    pthread_mutex_unlock(&w->mutex);
+    return snap;
 }

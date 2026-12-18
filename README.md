@@ -1,8 +1,8 @@
-# SIO — Snapshot-Input-Output (`v0.4 Experimental C11 Prototype`)
+# SIO — Snapshot-Input-Output (`v0.5 Experimental C11 Prototype`)
 
 [![CI](https://github.com/Tide0314/sio/actions/workflows/ci.yml/badge.svg)](https://github.com/Tide0314/sio/actions/workflows/ci.yml)
 
-> **Status**: Experimental architectural prototype (`v0.4`, MIT License). Validated on Linux (`-std=c11 -Wall -Wextra -Wpedantic -Werror`) under ASan/UBSan/LSan and ThreadSanitizer.
+> **Status**: Experimental architectural prototype (`v0.5`, MIT License). Validated on Linux (`-std=c11 -Wall -Wextra -Wpedantic -Werror`) under ASan/UBSan/LSan and ThreadSanitizer.
 
 SIO is an experimental **pure C11** software architecture that models an application as a **logical world** existing as an immutable snapshot, receiving external influences (`sio_input_t`), evolving deterministically according to defined laws (`F`), and producing external effects (`sio_output_t`).
 
@@ -48,7 +48,7 @@ sio/
 │   ├── config.h                 # sio_world_config_t & sio_rule_registry_t (JSON dynamic config)
 │   ├── engine.h                 # sio_engine_t (8-step atomic evolution & deterministic replay)
 │   ├── static_world.h           # Zero-malloc double-buffered C struct kernel + uint64 bitmasks
-│   └── persist.h                # Crash-safe atomic snapshot checkpoint + CRC32 WAL recovery
+│   └── persist.h                # Crash-safe checkpoints + header-covered CRC32 WAL + durable facade
 ├── src/
 │   ├── internal.h
 │   ├── value.c
@@ -70,7 +70,7 @@ sio/
 │   └── corpus/                  # Seed documents for deterministic fuzz smoke runs
 └── tests/
     ├── consumer/                # Installed-package find_package() smoke consumer
-    └── test_sio.c               # 25 CTest suites (callbacks, concurrency churn, random properties, WAL recovery, static world & TSan)
+    └── test_sio.c               # 27 CTest suites (callbacks, concurrency churn, random properties, WAL recovery, static world & TSan)
 ```
 
 ---
@@ -100,7 +100,7 @@ cmake --install build --prefix /usr/local
 ./build/sio_epoll_gateway
 ```
 
-### Durability, Typed JSON & Callback Lifetimes (v0.4)
+### Durability, Typed JSON & Callback Lifetimes (v0.5)
 
 - **Exact values on the wire**: snapshot/input/output/replay JSON uses schema v2.
   Numeric scalars are typed envelopes (`{"$type":"i64","$value":"..."}` and
@@ -109,15 +109,18 @@ cmake --install build --prefix /usr/local
   version round-trip exactly. Legacy v1 documents are still accepted for reading;
   their plain JSON numbers follow the old numeric inference rules. Declarative
   config JSON keeps accepting plain numbers and can also use typed envelopes.
-- **WAL + checkpoint watermark**: WAL frames (`SIOW` v2) carry a WAL generation id
+- **WAL + checkpoint watermark**: WAL frames (`SIOW` v3) carry a WAL generation id
   and a monotonic sequence number. In a checkpoint+WAL workflow, save checkpoints
   with `sio_persist_save_checkpoint(path, snapshot, wal, &err)`; the watermark
   (generation + last sequence reflected in the snapshot) prevents recovery from
   replaying non-idempotent inputs twice. `sio_wal_truncate()` starts a new WAL
   generation after a durable checkpoint. A torn final WAL record is repaired by
   truncation during recovery/open; a WAL input that does not commit aborts
-  recovery instead of being silently counted as recovered. WAL files written by
-  v0.1 use the old frame format and must not be mixed with v0.2+.
+  recovery instead of being silently counted as recovered. v3 CRC32 covers the
+  whole frame header (sequence, generation, length) plus payload, so a bit flip
+  in `wal_id` can no longer look like a new generation and duplicate replay.
+  Legacy v2 frames remain readable and can be followed by v3 appends; v0.1 WAL
+  files are not supported.
 - **Config-bound checkpoints**: `sio_engine_config_digest(engine, hex)` computes
   a deterministic 128-bit fingerprint of the active compiled world (policy,
   defaults, rule ids/triggers/writes/dependencies/enabled flags, invariant ids,
@@ -128,8 +131,19 @@ cmake --install build --prefix /usr/local
   recovery rejects a different configuration with `SIO_ERR_CONFIG_MISMATCH`
   before replaying WAL inputs. Custom C callbacks with opaque `user_data` should
   provide `digest_user_data` or pin plugin/module hashes alongside it.
-  Engine checkpointing and WAL use are single-writer: the caller must serialize
-  checkpoint capture with concurrent `evolve`/`reconfigure` and WAL appends.
+  For serialized evolve/checkpoint/WAL rotation use `sio_durable_world_t`
+  (`sio_durable_world_open/evolve/checkpoint/checkpoint_and_rotate`): one mutex
+  covers snapshot capture, config digest and WAL watermark. The lower-level
+  `sio_persist_save_engine_checkpoint` and raw WAL APIs remain single-writer
+  when called directly.
+- **Replay tape config binding**: `sio_replay_tape_bind_engine()` stores the
+  engine config digest in the tape (optional JSON field `config_digest`);
+  `sio_engine_replay_tape()` rejects a bound tape whose digest no longer
+  matches with `SIO_ERR_CONFIG_MISMATCH`. Unbound legacy tapes retain the old
+  behavior.
+- **Deterministic state digest under OOM**: `sio_snapshot_state_digest()` uses
+  allocation-free global-order fallback for >64 shards when the cursor table
+  cannot be allocated, so memory pressure cannot change the digest value.
 - **Callback ownership**: the call that removes an output sink waits for that
   subscription's in-flight callback from another thread, and a sink may remove
   itself in its own callback; no later output in that dispatch observes the
@@ -141,12 +155,25 @@ cmake --install build --prefix /usr/local
   generations. A borrowed snapshot pointer is valid through the first subsequent
   successful commit and is overwritten by the second; copy it if it must live
   longer.
+- **Static world stack footprint**: `sio_static_world_evolve()` uses a workspace
+  on the caller's stack (about 17 KB at default limits). Embedded callers can
+  supply caller-owned memory to `sio_static_world_evolve_with_scratch()` and
+  query the required size/alignment with `sio_static_world_scratch_size()`.
 - **Fuzzing**: `-DSIO_BUILD_FUZZERS=ON -DSIO_BUILD_TESTS=OFF -DSIO_BUILD_EXAMPLES=OFF` (Clang) builds the libFuzzer harness
   `sio_fuzz_serialization`, which round-trips accepted snapshot/input/output/
   tape documents and parses config JSON under persistent ASan/UBSan. CI runs a
   deterministic 20k-input smoke pass over the checked-in seed corpus.
 - **Reconfigure lock scope**: `sio_engine_reconfigure()` clones and compiles the
   candidate world outside `evolve_mutex`; only publication is serialized.
+  Rule add/remove/enable edits likewise build/validate candidates optimistically
+  and retry on generation drift. Reconfigure publishes snapshot+config in one
+  critical section.
+- **Commit/dispatch decoupling**: `sio_engine_evolve()` releases `evolve_mutex`
+  before sink delivery. Output-producing commits are dispatched in commit-ticket
+  order while later no-output evolutions can continue; output sinks still see
+  the current published snapshot (possibly newer than their output version under
+  concurrent evolution). The re-entrancy guard now covers rule/invariant
+  callbacks as well as OutputSink callbacks.
   `concurrent_sink_lifecycle` exercises blocking cross-thread sink removal,
   concurrent add/remove/free churn during evolution, and concurrent
   reconfigure+evolve under TSan.
@@ -207,7 +234,7 @@ For design details, ownership conventions, assumptions, trade-offs, plugin strat
 
 ---
 
-## Roadmap (`v0.4+`)
+## Roadmap (`v0.5+`)
 
 - **Dynamic C Plugin Loader**: `dlopen`/`dlsym` ABI boundary integrated with `sio_rule_registry_t` and plugin hash pinning in `sio_replay_tape_t`.
 - **Fuzzing & Static Analysis**: `libFuzzer` harnesses for JSON parsers, WAL recovery, and evolution sequences.
