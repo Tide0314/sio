@@ -19,6 +19,20 @@
 #include <string.h>
 #include <unistd.h>
 
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sched.h>
+#endif
+
+static void rv_thread_yield(void) {
+#ifdef _WIN32
+    Sleep(0);
+#else
+    (void)sched_yield();
+#endif
+}
+
 #define SIO_ASSERT(cond)                                                                         \
     do {                                                                                         \
         if (!(cond)) {                                                                           \
@@ -2726,6 +2740,264 @@ static void test_property_roundtrip(void) {
     }
 }
 
+/* 25. Concurrent sink lifecycle: blocking remove and add/remove/evolve churn. */
+static void rv_tick_rule(
+    const sio_snapshot_view_t *view,
+    const sio_input_t *input,
+    sio_proposal_t *prop,
+    void *user_data) {
+    (void)input;
+    (void)user_data;
+    SIO_ASSERT(sio_proposal_set_int(prop, "x", sio_view_get_int(view, "x", 0) + 1) == SIO_OK);
+    SIO_ASSERT(sio_proposal_emit(prop, "tick", NULL) == SIO_OK);
+}
+
+static sio_engine_t *rv_make_tick_engine(void) {
+    sio_error_t err = {0};
+    sio_world_config_t *cfg = sio_world_config_create();
+    SIO_ASSERT(cfg != NULL);
+    const char *triggers[] = {"tick"};
+    const char *writes[] = {"x"};
+    SIO_ASSERT(sio_world_config_add_input_rule(cfg, &(sio_input_rule_desc_t){
+        .id = "tick", .trigger_inputs = triggers, .trigger_count = 1,
+        .writes = writes, .write_count = 1, .enabled = true, .evaluate = rv_tick_rule}, &err) == SIO_OK);
+    sio_kv_map_t init;
+    sio_kv_map_init(&init);
+    SIO_ASSERT(sio_kv_map_set_int(&init, "x", 0) == SIO_OK);
+    sio_engine_t *eng = sio_engine_create_from_state(&init, cfg, &err);
+    SIO_ASSERT(eng != NULL);
+    sio_world_config_destroy(cfg);
+    sio_kv_map_free(&init);
+    return eng;
+}
+
+typedef struct {
+    sio_engine_t *engine;
+    uint64_t sink_id;
+    atomic_int entered;
+    atomic_int release;
+    atomic_int remove_started;
+    atomic_int remove_done;
+} rv_wait_remove_ctx_t;
+
+static void rv_blocking_sink(const sio_output_t *out, void *user_data) {
+    (void)out;
+    rv_wait_remove_ctx_t *ctx = (rv_wait_remove_ctx_t *)user_data;
+    atomic_store_explicit(&ctx->entered, 1, memory_order_release);
+    while (!atomic_load_explicit(&ctx->release, memory_order_acquire)) {
+        /* The main thread releases us only after proving remove() blocks. */
+        rv_thread_yield();
+    }
+}
+
+typedef struct {
+    sio_engine_t *engine;
+    sio_input_t input;
+    atomic_int finished;
+} rv_evolve_once_arg_t;
+
+static void *rv_evolve_once_thread(void *arg) {
+    rv_evolve_once_arg_t *a = (rv_evolve_once_arg_t *)arg;
+    sio_evolution_result_t res;
+    SIO_ASSERT(sio_engine_evolve(a->engine, &a->input, &res) == SIO_OK);
+    SIO_ASSERT(res.committed);
+    sio_evolution_result_free(&res);
+    atomic_store_explicit(&a->finished, 1, memory_order_release);
+    return NULL;
+}
+
+static void *rv_wait_remove_thread(void *arg) {
+    rv_wait_remove_ctx_t *ctx = (rv_wait_remove_ctx_t *)arg;
+    atomic_store_explicit(&ctx->remove_started, 1, memory_order_release);
+    sio_engine_remove_output_sink(ctx->engine, ctx->sink_id);
+    atomic_store_explicit(&ctx->remove_done, 1, memory_order_release);
+    return NULL;
+}
+
+typedef struct {
+    atomic_int calls;
+} rv_churn_ctx_t;
+
+static atomic_size_t g_rv_churn_callbacks;
+
+static void rv_churn_sink(const sio_output_t *out, void *user_data) {
+    (void)out;
+    rv_churn_ctx_t *ctx = (rv_churn_ctx_t *)user_data;
+    atomic_fetch_add_explicit(&ctx->calls, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_rv_churn_callbacks, 1, memory_order_relaxed);
+    for (volatile int spin = 0; spin < 50; ++spin) {
+    }
+}
+
+typedef struct {
+    sio_engine_t *engine;
+    const sio_input_t *input;
+    atomic_int *start;
+} rv_churn_worker_arg_t;
+
+static void *rv_churn_sink_thread(void *arg) {
+    rv_churn_worker_arg_t *w = (rv_churn_worker_arg_t *)arg;
+    while (!atomic_load_explicit(w->start, memory_order_acquire)) {
+        rv_thread_yield();
+    }
+    for (int i = 0; i < 300; ++i) {
+        rv_churn_ctx_t *ctx = (rv_churn_ctx_t *)calloc(1, sizeof(*ctx));
+        SIO_ASSERT(ctx != NULL);
+        atomic_init(&ctx->calls, 0);
+        uint64_t id = sio_engine_add_output_sink(w->engine, rv_churn_sink, ctx);
+        SIO_ASSERT(id != 0);
+        for (volatile int spin = 0; spin < 20; ++spin) {
+        }
+        sio_engine_remove_output_sink(w->engine, id);
+        free(ctx);
+    }
+    return NULL;
+}
+
+static void *rv_churn_evolve_thread(void *arg) {
+    rv_churn_worker_arg_t *w = (rv_churn_worker_arg_t *)arg;
+    while (!atomic_load_explicit(w->start, memory_order_acquire)) {
+        rv_thread_yield();
+    }
+    for (int i = 0; i < 250; ++i) {
+        sio_evolution_result_t res;
+        SIO_ASSERT(sio_engine_evolve(w->engine, w->input, &res) == SIO_OK);
+        SIO_ASSERT(res.committed);
+        sio_evolution_result_free(&res);
+    }
+    return NULL;
+}
+
+typedef struct {
+    sio_engine_t *engine;
+    const sio_world_config_t *cfg;
+    atomic_int *start;
+} rv_reconfig_arg_t;
+
+static void *rv_reconfig_thread(void *arg) {
+    rv_reconfig_arg_t *w = (rv_reconfig_arg_t *)arg;
+    while (!atomic_load_explicit(w->start, memory_order_acquire)) {
+        rv_thread_yield();
+    }
+    for (int i = 0; i < 100; ++i) {
+        sio_error_t err = {0};
+        SIO_ASSERT(sio_engine_reconfigure(w->engine, w->cfg, &err) == SIO_OK);
+    }
+    return NULL;
+}
+
+static void test_concurrent_sink_lifecycle(void) {
+    sio_error_t err = {0};
+    sio_input_t tick;
+    SIO_ASSERT(sio_input_init(&tick, "tick", NULL, NULL) == SIO_OK);
+
+    /* Deterministic check: remove() from another thread waits for the callback. */
+    sio_engine_t *eng = rv_make_tick_engine();
+    rv_wait_remove_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.engine = eng;
+    atomic_init(&ctx.entered, 0);
+    atomic_init(&ctx.release, 0);
+    atomic_init(&ctx.remove_started, 0);
+    atomic_init(&ctx.remove_done, 0);
+    ctx.sink_id = sio_engine_add_output_sink(eng, rv_blocking_sink, &ctx);
+    SIO_ASSERT(ctx.sink_id != 0);
+    rv_evolve_once_arg_t ev_arg;
+    ev_arg.engine = eng;
+    ev_arg.input = tick;
+    atomic_init(&ev_arg.finished, 0);
+    pthread_t ev_thread, rm_thread;
+    SIO_ASSERT(pthread_create(&ev_thread, NULL, rv_evolve_once_thread, &ev_arg) == 0);
+    while (!atomic_load_explicit(&ctx.entered, memory_order_acquire)) {
+        rv_thread_yield();
+    }
+    SIO_ASSERT(pthread_create(&rm_thread, NULL, rv_wait_remove_thread, &ctx) == 0);
+    while (!atomic_load_explicit(&ctx.remove_started, memory_order_acquire)) {
+        rv_thread_yield();
+    }
+#ifdef _WIN32
+    Sleep(20);
+#else
+    for (int i = 0; i < 10000; ++i) {
+        (void)sched_yield();
+    }
+#endif
+    SIO_ASSERT(atomic_load_explicit(&ctx.remove_done, memory_order_acquire) == 0);
+    atomic_store_explicit(&ctx.release, 1, memory_order_release);
+    SIO_ASSERT(pthread_join(ev_thread, NULL) == 0);
+    SIO_ASSERT(pthread_join(rm_thread, NULL) == 0);
+    SIO_ASSERT(atomic_load_explicit(&ctx.remove_done, memory_order_acquire) == 1);
+    const sio_snapshot_t *snap = sio_engine_snapshot(eng);
+    SIO_ASSERT_EQ_INT(sio_snapshot_get_int(snap, "x", -1), 1);
+    sio_snapshot_release(snap);
+    sio_engine_destroy(eng);
+
+    /* Churn add/remove/free concurrently with many evolving writers. */
+    eng = rv_make_tick_engine();
+    atomic_int start;
+    atomic_init(&start, 0);
+    atomic_init(&g_rv_churn_callbacks, 0);
+    rv_churn_worker_arg_t warg = {.engine = eng, .input = &tick, .start = &start};
+    pthread_t evolvers[4], churners[2];
+    for (int i = 0; i < 4; ++i) {
+        SIO_ASSERT(pthread_create(&evolvers[i], NULL, rv_churn_evolve_thread, &warg) == 0);
+    }
+    for (int i = 0; i < 2; ++i) {
+        SIO_ASSERT(pthread_create(&churners[i], NULL, rv_churn_sink_thread, &warg) == 0);
+    }
+    atomic_store_explicit(&start, 1, memory_order_release);
+    for (int i = 0; i < 4; ++i) {
+        SIO_ASSERT(pthread_join(evolvers[i], NULL) == 0);
+    }
+    for (int i = 0; i < 2; ++i) {
+        SIO_ASSERT(pthread_join(churners[i], NULL) == 0);
+    }
+    snap = sio_engine_snapshot(eng);
+    SIO_ASSERT_EQ_INT(sio_snapshot_get_int(snap, "x", -1), 1000);
+    SIO_ASSERT_EQ_INT(sio_snapshot_version(snap), 1000);
+    sio_snapshot_release(snap);
+    sio_engine_destroy(eng);
+
+    /* Concurrent evolves + reconfigures: compile outside lock, publish atomically. */
+    eng = rv_make_tick_engine();
+    sio_world_config_t *c1 = sio_world_config_create();
+    sio_world_config_t *c2 = sio_world_config_create();
+    SIO_ASSERT(c1 && c2);
+    SIO_ASSERT(sio_world_config_add_input_rule(c1, &(sio_input_rule_desc_t){
+        .id = "tick", .trigger_inputs = (const char *const[]){"tick"}, .trigger_count = 1,
+        .writes = (const char *const[]){"x"}, .write_count = 1, .enabled = true,
+        .evaluate = rv_tick_rule}, &err) == SIO_OK);
+    SIO_ASSERT(sio_world_config_add_input_rule(c2, &(sio_input_rule_desc_t){
+        .id = "tick", .trigger_inputs = (const char *const[]){"tick"}, .trigger_count = 1,
+        .writes = (const char *const[]){"x"}, .write_count = 1, .enabled = true,
+        .evaluate = rv_tick_rule}, &err) == SIO_OK);
+    atomic_int rc_start;
+    atomic_init(&rc_start, 0);
+    rv_reconfig_arg_t rc_arg[2] = {
+        {.engine = eng, .cfg = c1, .start = &rc_start},
+        {.engine = eng, .cfg = c2, .start = &rc_start},
+    };
+    rv_churn_worker_arg_t ev_arg2 = {.engine = eng, .input = &tick, .start = &rc_start};
+    pthread_t rc_threads[2], ev_threads[2];
+    for (int i = 0; i < 2; ++i) {
+        SIO_ASSERT(pthread_create(&rc_threads[i], NULL, rv_reconfig_thread, &rc_arg[i]) == 0);
+        SIO_ASSERT(pthread_create(&ev_threads[i], NULL, rv_churn_evolve_thread, &ev_arg2) == 0);
+    }
+    atomic_store_explicit(&rc_start, 1, memory_order_release);
+    for (int i = 0; i < 2; ++i) {
+        SIO_ASSERT(pthread_join(rc_threads[i], NULL) == 0);
+        SIO_ASSERT(pthread_join(ev_threads[i], NULL) == 0);
+    }
+    snap = sio_engine_snapshot(eng);
+    SIO_ASSERT_EQ_INT(sio_snapshot_get_int(snap, "x", -1), 500);
+    SIO_ASSERT_EQ_INT(sio_snapshot_version(snap), 500);
+    sio_snapshot_release(snap);
+    sio_world_config_destroy(c1);
+    sio_world_config_destroy(c2);
+    sio_engine_destroy(eng);
+    sio_input_free(&tick);
+}
+
 typedef struct {
     const char *name;
     void (*fn)(void);
@@ -2760,6 +3032,7 @@ int main(int argc, char **argv) {
         {"config_validation_hardening", test_config_validation_hardening},
         {"static_world_hardening", test_static_world_hardening},
         {"property_roundtrip", test_property_roundtrip},
+        {"concurrent_sink_lifecycle", test_concurrent_sink_lifecycle},
     };
     const size_t case_count = sizeof(cases) / sizeof(cases[0]);
 

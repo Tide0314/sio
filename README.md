@@ -1,8 +1,8 @@
-# SIO — Snapshot-Input-Output (`v0.3 Experimental C11 Prototype`)
+# SIO — Snapshot-Input-Output (`v0.4 Experimental C11 Prototype`)
 
 [![CI](https://github.com/Tide0314/sio/actions/workflows/ci.yml/badge.svg)](https://github.com/Tide0314/sio/actions/workflows/ci.yml)
 
-> **Status**: Experimental architectural prototype (`v0.3`, MIT License). Validated on Linux (`-std=c11 -Wall -Wextra -Wpedantic -Werror`) under ASan/UBSan/LSan and ThreadSanitizer.
+> **Status**: Experimental architectural prototype (`v0.4`, MIT License). Validated on Linux (`-std=c11 -Wall -Wextra -Wpedantic -Werror`) under ASan/UBSan/LSan and ThreadSanitizer.
 
 SIO is an experimental **pure C11** software architecture that models an application as a **logical world** existing as an immutable snapshot, receiving external influences (`sio_input_t`), evolving deterministically according to defined laws (`F`), and producing external effects (`sio_output_t`).
 
@@ -29,7 +29,7 @@ There are **exactly three fundamental elements** in the SIO programming model:
 
 ```text
 sio/
-├── .github/workflows/ci.yml     # GCC/Clang Release + ASan/UBSan + TSan + libFuzzer smoke CI
+├── .github/workflows/ci.yml     # GCC/Clang Release + ASan/UBSan + TSan + libFuzzer + benchmark smoke CI
 ├── CMakeLists.txt               # C11 build, CTest, and CMake package install()
 ├── cmake/sioConfig.cmake.in
 ├── LICENSE                      # MIT License
@@ -63,12 +63,14 @@ sio/
 │   ├── smart_light/             # Desired vs. actual physical state + failure feedback + replay
 │   ├── multi_world_timer/       # Multi-world Output->Input composition + explicit timer retries
 │   └── epoll_gateway/           # Real Linux epoll + timerfd + socketpair zero-malloc shell
+├── bench/
+│   └── bench_sio.c              # Reproducible lookup / evolve / serialize / parse microbenchmarks
 ├── fuzz/
 │   ├── fuzz_serialization.c     # libFuzzer round-trip harness for all JSON surfaces
 │   └── corpus/                  # Seed documents for deterministic fuzz smoke runs
 └── tests/
     ├── consumer/                # Installed-package find_package() smoke consumer
-    └── test_sio.c               # 24 CTest suites (callbacks, random properties, WAL recovery, static world & TSan)
+    └── test_sio.c               # 25 CTest suites (callbacks, concurrency churn, random properties, WAL recovery, static world & TSan)
 ```
 
 ---
@@ -98,7 +100,7 @@ cmake --install build --prefix /usr/local
 ./build/sio_epoll_gateway
 ```
 
-### Durability, Typed JSON & Callback Lifetimes (v0.3)
+### Durability, Typed JSON & Callback Lifetimes (v0.4)
 
 - **Exact values on the wire**: snapshot/input/output/replay JSON uses schema v2.
   Numeric scalars are typed envelopes (`{"$type":"i64","$value":"..."}` and
@@ -143,6 +145,25 @@ cmake --install build --prefix /usr/local
   `sio_fuzz_serialization`, which round-trips accepted snapshot/input/output/
   tape documents and parses config JSON under persistent ASan/UBSan. CI runs a
   deterministic 20k-input smoke pass over the checked-in seed corpus.
+- **Reconfigure lock scope**: `sio_engine_reconfigure()` clones and compiles the
+  candidate world outside `evolve_mutex`; only publication is serialized.
+  `concurrent_sink_lifecycle` exercises blocking cross-thread sink removal,
+  concurrent add/remove/free churn during evolution, and concurrent
+  reconfigure+evolve under TSan.
+
+### Reproducible Microbenchmarks
+
+```bash
+cmake -S . -B build-bench -DCMAKE_BUILD_TYPE=Release \
+  -DSIO_BUILD_EXAMPLES=OFF -DSIO_BUILD_TESTS=OFF -DSIO_BUILD_BENCHMARKS=ON
+cmake --build build-bench -j$(nproc)
+./build-bench/sio_bench --quick
+```
+
+The benchmark reports single-threaded snapshot lookup (allocation-free sharded
+bsearch), one-rule evolution (including atomic snapshot creation and result
+teardown), snapshot serialization and parsing. CI runs the `--quick` mode on
+`gcc-release` for smoke coverage; numbers are machine-dependent.
 
 ---
 
@@ -186,7 +207,7 @@ For design details, ownership conventions, assumptions, trade-offs, plugin strat
 
 ---
 
-## Roadmap (`v0.3+`)
+## Roadmap (`v0.4+`)
 
 - **Dynamic C Plugin Loader**: `dlopen`/`dlsym` ABI boundary integrated with `sio_rule_registry_t` and plugin hash pinning in `sio_replay_tape_t`.
 - **Fuzzing & Static Analysis**: `libFuzzer` harnesses for JSON parsers, WAL recovery, and evolution sequences.

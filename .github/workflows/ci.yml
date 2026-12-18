@@ -77,6 +77,14 @@ jobs:
           cmake --build consumer-build
           ./consumer-build/sio_consumer
 
+      - name: Build and run microbenchmarks (quick)
+        if: matrix.name == 'gcc-release'
+        run: |
+          cmake -S . -B bench-build -DCMAKE_BUILD_TYPE=Release \
+            -DSIO_BUILD_EXAMPLES=OFF -DSIO_BUILD_TESTS=OFF -DSIO_BUILD_BENCHMARKS=ON
+          cmake --build bench-build -j$(nproc)
+          ./bench-build/sio_bench --quick
+
   fuzz-smoke:
     runs-on: ubuntu-24.04
     steps:

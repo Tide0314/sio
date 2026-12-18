@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(sio VERSION 0.3.0 LANGUAGES C)
+project(sio VERSION 0.4.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -8,6 +8,7 @@ set(CMAKE_C_EXTENSIONS OFF)
 option(SIO_BUILD_EXAMPLES "Build SIO example applications" ON)
 option(SIO_BUILD_TESTS "Build SIO unit tests" ON)
 option(SIO_BUILD_FUZZERS "Build libFuzzer harnesses (Clang only)" OFF)
+option(SIO_BUILD_BENCHMARKS "Build SIO microbenchmarks" OFF)
 
 if(SIO_BUILD_FUZZERS)
     if(NOT CMAKE_C_COMPILER_ID MATCHES "Clang")
@@ -160,6 +161,7 @@ if(BUILD_TESTING AND SIO_BUILD_TESTS)
         config_validation_hardening
         static_world_hardening
         property_roundtrip
+        concurrent_sink_lifecycle
     )
         add_test(NAME sio.${test_case} COMMAND sio_tests --case=${test_case})
         set_tests_properties(sio.${test_case} PROPERTIES TIMEOUT 30)
@@ -173,4 +175,12 @@ if(SIO_BUILD_FUZZERS)
     target_link_libraries(sio_fuzz_serialization PRIVATE sio::sio)
     target_compile_options(sio_fuzz_serialization PRIVATE -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer)
     target_link_options(sio_fuzz_serialization PRIVATE -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer)
+endif()
+
+if(SIO_BUILD_BENCHMARKS)
+    add_executable(sio_bench bench/bench_sio.c)
+    target_link_libraries(sio_bench PRIVATE sio::sio)
+    if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(sio_bench PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
 endif()
