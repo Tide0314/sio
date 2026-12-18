@@ -48,6 +48,13 @@ sio_status_t sio_persist_save_checkpoint(
  * Prefer this over sio_persist_save_checkpoint when recovery must detect
  * rule/config drift. The WAL is fsync'd first and the snapshot is retained
  * internally for the duration of the save.
+ *
+ * Concurrency contract: the caller must serialize this call with respect to
+ * sio_engine_evolve/reconfigure/mutation on the engine and with respect to
+ * sio_wal_append/truncate on the WAL. Snapshot, config digest and WAL
+ * watermark are captured as separate steps, so concurrent writers can produce
+ * a checkpoint that describes no single point in time. sio_wal_t is not
+ * internally synchronized; the same rule applies to sio_persist_save_checkpoint.
  */
 sio_status_t sio_persist_save_engine_checkpoint(
     const char *checkpoint_path,

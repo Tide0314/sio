@@ -2335,6 +2335,40 @@ static void test_config_validation_hardening(void) {
     sio_engine_destroy(e1);
     sio_engine_destroy(e2);
     sio_engine_destroy(e3);
+
+    /* Same ids/structure but different declarative semantics must change the digest. */
+    const char *semantic_configs[] = {
+        "{\"rules\":[{\"id\":\"r\",\"kind\":\"input\",\"on_input\":\"go\",\"writes\":[\"x\"],"
+        "\"actions\":[{\"op\":\"increment\",\"key\":\"x\",\"by\":1}]}],"
+        "\"invariants\":[{\"id\":\"i\",\"key\":\"x\",\"op\":\"between\",\"min\":0,\"max\":9}]}",
+        "{\"rules\":[{\"id\":\"r\",\"kind\":\"input\",\"on_input\":\"go\",\"writes\":[\"x\"],"
+        "\"actions\":[{\"op\":\"increment\",\"key\":\"x\",\"by\":1}]}],"
+        "\"invariants\":[{\"id\":\"i\",\"key\":\"x\",\"op\":\"between\",\"min\":0,\"max\":9}]}",
+        "{\"rules\":[{\"id\":\"r\",\"kind\":\"input\",\"on_input\":\"go\",\"writes\":[\"x\"],"
+        "\"actions\":[{\"op\":\"increment\",\"key\":\"x\",\"by\":2}]}],"
+        "\"invariants\":[{\"id\":\"i\",\"key\":\"x\",\"op\":\"between\",\"min\":0,\"max\":5}]}",
+        "{\"rules\":[{\"id\":\"r\",\"kind\":\"input\",\"on_input\":\"go\",\"writes\":[\"x\"],"
+        "\"when\":[{\"key\":\"x\",\"op\":\"gte\",\"value\":1}],"
+        "\"actions\":[{\"op\":\"increment\",\"key\":\"x\",\"by\":1}]}],"
+        "\"invariants\":[{\"id\":\"i\",\"key\":\"x\",\"op\":\"between\",\"min\":0,\"max\":9}]}",
+    };
+    char semantic_digests[4][33];
+    for (size_t i = 0; i < 4; ++i) {
+        err = (sio_error_t){0};
+        cfg = NULL;
+        SIO_ASSERT(sio_world_config_from_json_string(semantic_configs[i], NULL, &cfg, &err) == SIO_OK);
+        sio_kv_map_init(&init);
+        SIO_ASSERT(sio_kv_map_set_int(&init, "x", 0) == SIO_OK);
+        eng = sio_engine_create_from_state(&init, cfg, &err);
+        SIO_ASSERT(eng != NULL);
+        sio_kv_map_free(&init);
+        sio_world_config_destroy(cfg);
+        sio_engine_config_digest(eng, semantic_digests[i]);
+        sio_engine_destroy(eng);
+    }
+    SIO_ASSERT_STREQ(semantic_digests[0], semantic_digests[1]);
+    SIO_ASSERT(strcmp(semantic_digests[0], semantic_digests[2]) != 0);
+    SIO_ASSERT(strcmp(semantic_digests[0], semantic_digests[3]) != 0);
 }
 
 /* 23. Static world schema/buffer validation, full-step reentrancy guard, sink clear. */

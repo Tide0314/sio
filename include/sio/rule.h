@@ -53,6 +53,16 @@ typedef bool (*sio_invariant_check_fn)(
 
 typedef void *(*sio_user_data_clone_fn)(void *user_data);
 typedef void (*sio_user_data_destroy_fn)(void *user_data);
+/*
+ * Optional deterministic semantic fingerprint for owned/borrowed user_data.
+ * Write 32 lowercase hex digits plus NUL into out_hex. When supplied,
+ * sio_engine_config_digest() includes this value so checkpoint recovery can
+ * detect semantic drift hidden inside user_data (declarative JSON rules and
+ * invariants provide built-in implementations). It must not mutate state.
+ * Without this hook the engine digest covers only structural configuration;
+ * pin callback/plugin code or opaque data hashes yourself.
+ */
+typedef void (*sio_user_data_digest_fn)(const void *user_data, char out_hex[33]);
 
 /*
  * user_data ownership for all rule/invariant descriptors:
@@ -73,6 +83,7 @@ typedef struct {
     void *user_data;
     sio_user_data_clone_fn clone_user_data;
     sio_user_data_destroy_fn destroy_user_data;
+    sio_user_data_digest_fn digest_user_data;
 } sio_input_rule_desc_t;
 
 typedef struct {
@@ -86,6 +97,7 @@ typedef struct {
     void *user_data;
     sio_user_data_clone_fn clone_user_data;
     sio_user_data_destroy_fn destroy_user_data;
+    sio_user_data_digest_fn digest_user_data;
 } sio_dependent_rule_desc_t;
 
 typedef struct {
@@ -94,6 +106,7 @@ typedef struct {
     void *user_data;
     sio_user_data_clone_fn clone_user_data;
     sio_user_data_destroy_fn destroy_user_data;
+    sio_user_data_digest_fn digest_user_data;
 } sio_invariant_desc_t;
 
 #ifdef __cplusplus

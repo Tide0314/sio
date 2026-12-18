@@ -716,6 +716,22 @@ static void cfg_digest_value(uint64_t *h1, uint64_t *h2, const sio_value_t *valu
     }
 }
 
+static void cfg_digest_user_data(
+    uint64_t *h1,
+    uint64_t *h2,
+    const void *user_data,
+    sio_user_data_digest_fn digest_fn) {
+    if (digest_fn && user_data) {
+        char semantic[33] = {0};
+        digest_fn(user_data, semantic);
+        semantic[32] = '\0';
+        cfg_digest_u64(h1, h2, 1U);
+        cfg_digest_str(h1, h2, semantic);
+    } else {
+        cfg_digest_u64(h1, h2, 0U);
+    }
+}
+
 void sio_engine_config_digest(const sio_engine_t *engine, char out_hex[33]) {
     if (!out_hex) {
         return;
@@ -754,6 +770,7 @@ void sio_engine_config_digest(const sio_engine_t *engine, char out_hex[33]) {
             for (size_t j = 0; j < r->writes.count; ++j) {
                 cfg_digest_str(&h1, &h2, r->writes.items[j]);
             }
+            cfg_digest_user_data(&h1, &h2, r->user_data, r->digest_user_data);
         }
 
         cfg_digest_u64(&h1, &h2, (uint64_t)cw->dependent_rule_count);
@@ -769,11 +786,14 @@ void sio_engine_config_digest(const sio_engine_t *engine, char out_hex[33]) {
             for (size_t j = 0; j < r->writes.count; ++j) {
                 cfg_digest_str(&h1, &h2, r->writes.items[j]);
             }
+            cfg_digest_user_data(&h1, &h2, r->user_data, r->digest_user_data);
         }
 
         cfg_digest_u64(&h1, &h2, (uint64_t)cw->invariant_count);
         for (size_t i = 0; i < cw->invariant_count; ++i) {
             cfg_digest_str(&h1, &h2, cw->invariants[i].id);
+            cfg_digest_user_data(
+                &h1, &h2, cw->invariants[i].user_data, cw->invariants[i].digest_user_data);
         }
         pthread_mutex_unlock(&eng->config_mutex);
     }
