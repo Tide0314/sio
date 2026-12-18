@@ -76,3 +76,28 @@ jobs:
           cmake -S tests/consumer -B consumer-build -DCMAKE_PREFIX_PATH="$PWD/_install"
           cmake --build consumer-build
           ./consumer-build/sio_consumer
+
+  fuzz-smoke:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake clang
+
+      - name: Configure fuzzers
+        env:
+          CC: clang
+        run: |
+          cmake -S . -B fuzz-build -DCMAKE_BUILD_TYPE=Debug \
+            -DSIO_BUILD_EXAMPLES=OFF -DSIO_BUILD_TESTS=OFF -DBUILD_TESTING=OFF \
+            -DSIO_BUILD_FUZZERS=ON
+
+      - name: Build fuzzers
+        run: cmake --build fuzz-build -j$(nproc)
+
+      - name: Fuzz parser/config round-trip smoke
+        run: ./fuzz-build/sio_fuzz_serialization fuzz/corpus -runs=20000 -max_len=2048 -seed=1

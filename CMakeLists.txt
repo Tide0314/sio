@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(sio VERSION 0.2.0 LANGUAGES C)
+project(sio VERSION 0.3.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -7,6 +7,16 @@ set(CMAKE_C_EXTENSIONS OFF)
 
 option(SIO_BUILD_EXAMPLES "Build SIO example applications" ON)
 option(SIO_BUILD_TESTS "Build SIO unit tests" ON)
+option(SIO_BUILD_FUZZERS "Build libFuzzer harnesses (Clang only)" OFF)
+
+if(SIO_BUILD_FUZZERS)
+    if(NOT CMAKE_C_COMPILER_ID MATCHES "Clang")
+        message(FATAL_ERROR "SIO_BUILD_FUZZERS requires Clang (libFuzzer)")
+    endif()
+    if(SIO_BUILD_TESTS OR SIO_BUILD_EXAMPLES)
+        message(FATAL_ERROR "SIO_BUILD_FUZZERS requires -DSIO_BUILD_TESTS=OFF -DSIO_BUILD_EXAMPLES=OFF")
+    endif()
+endif()
 
 include(CTest)
 include(GNUInstallDirs)
@@ -149,8 +159,18 @@ if(BUILD_TESTING AND SIO_BUILD_TESTS)
         persistence_resume_and_rotation
         config_validation_hardening
         static_world_hardening
+        property_roundtrip
     )
         add_test(NAME sio.${test_case} COMMAND sio_tests --case=${test_case})
         set_tests_properties(sio.${test_case} PROPERTIES TIMEOUT 30)
     endforeach()
+endif()
+
+if(SIO_BUILD_FUZZERS)
+    target_compile_options(sio PRIVATE -fsanitize=fuzzer-no-link,address,undefined -fno-omit-frame-pointer)
+    target_compile_options(sio_cjson PRIVATE -fsanitize=fuzzer-no-link,address,undefined -fno-omit-frame-pointer)
+    add_executable(sio_fuzz_serialization fuzz/fuzz_serialization.c)
+    target_link_libraries(sio_fuzz_serialization PRIVATE sio::sio)
+    target_compile_options(sio_fuzz_serialization PRIVATE -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer)
+    target_link_options(sio_fuzz_serialization PRIVATE -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer)
 endif()

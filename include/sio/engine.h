@@ -76,6 +76,16 @@ const sio_snapshot_t *sio_engine_snapshot(const sio_engine_t *engine);
 sio_conflict_policy_t sio_engine_conflict_policy(const sio_engine_t *engine);
 size_t sio_engine_input_rule_count(const sio_engine_t *engine);
 size_t sio_engine_dependent_rule_count(const sio_engine_t *engine);
+/*
+ * Deterministic 128-bit fingerprint of the active compiled world
+ * (conflict policy, default state, rule ids/enabled flags/triggers/declared
+ * writes/dependencies and invariant ids), rendered as 32 lowercase hex digits.
+ * It is persisted by sio_persist_save_engine_checkpoint() so recovery can
+ * reject configuration drift. It does not identify C callback bodies or
+ * borrowed user_data; deploy those together with a fixed config digest
+ * (e.g. plugin hash) when they can change independently.
+ */
+void sio_engine_config_digest(const sio_engine_t *engine, char out_hex[33]);
 sio_status_t sio_engine_get_dependent_rule_order(
     const sio_engine_t *engine,
     char ***out_ids,
